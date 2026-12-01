@@ -13,6 +13,7 @@ import android.media.Ringtone
 import android.media.RingtoneManager
 import android.provider.Settings
 import android.util.Log
+import fr.tablette.appels.R
 import fr.tablette.appels.core.Contact
 import fr.tablette.appels.kiosk.MainActivity
 import kotlin.math.ceil
@@ -35,14 +36,16 @@ class Ringer(context: Context) {
     }
 
     private fun createChannels() {
-        val calls = NotificationChannel(CHANNEL_CALLS, "Appels", NotificationManager.IMPORTANCE_HIGH).apply {
+        val callsName = app.getString(R.string.call_channel_name)
+        val calls = NotificationChannel(CHANNEL_CALLS, callsName, NotificationManager.IMPORTANCE_HIGH).apply {
             description = "Appels entrants"
             // Le son est joue par startRingtone(), pas par la notification.
             setSound(null, null)
             enableVibration(false)
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
-        val service = NotificationChannel(CHANNEL_SERVICE, "Connexion", NotificationManager.IMPORTANCE_MIN).apply {
+        val serviceName = app.getString(R.string.service_channel_name)
+        val service = NotificationChannel(CHANNEL_SERVICE, serviceName, NotificationManager.IMPORTANCE_MIN).apply {
             description = "Connexion permanente au service d'appel"
             setShowBadge(false)
         }

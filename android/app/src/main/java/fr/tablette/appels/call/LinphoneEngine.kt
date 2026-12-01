@@ -16,7 +16,6 @@ import fr.tablette.appels.core.Contact
 import fr.tablette.appels.core.ContactRepository
 import fr.tablette.appels.core.DenyReason
 import fr.tablette.appels.core.MediaGuard
-import fr.tablette.appels.core.PromptPlayer
 import fr.tablette.appels.core.RegistrationState
 import fr.tablette.appels.core.RuleDecision
 import fr.tablette.appels.core.RulesEngine
@@ -50,6 +49,9 @@ import org.linphone.core.RegistrationState as LinphoneRegistrationState
  *   ZRTP gate (ZrtpGate) opens for THIS call; any later drop closes everything and hangs up;
  * - every end of call blocks capture again (MediaGuard) and writes a CallLogEntry (no IP).
  *
+ * The engine never speaks to the child: the UI (ui/ChildScreens.kt, ui/Labels.kt) owns every
+ * spoken prompt, driven by CallUiState (Ended outcomes, deny voices, the 1-minute warning).
+ *
  * Threading: every Linphone call happens on the main thread (core auto-iterate).
  * Public methods may be called from any thread; they are posted to the main thread.
  */
@@ -61,7 +63,6 @@ class LinphoneEngine(
     private val sipAccount: SipAccountRepository,
     private val callLog: CallLogRepository,
     private val mediaGuard: MediaGuard,
-    private val prompts: PromptPlayer,
     private val ringer: Ringer,
 ) : CallEngine {
 
@@ -570,7 +571,6 @@ class LinphoneEngine(
                 Log.i(TAG, "Outgoing call to ${contact.id} denied: ${decision.reason}")
                 appendLog(now, contact, contact.sipAddress, CallDirection.CHILD_TO_CONTACT, CallOutcome.DENIED_BY_RULES, 0)
                 publishEnded(contact, CallOutcome.DENIED_BY_RULES)
-                speak(denyText(decision.reason, contact.displayName))
                 return
             }
         }
@@ -578,7 +578,7 @@ class LinphoneEngine(
         val c = core
         if (c == null || !coreStarted) {
             Log.e(TAG, "Cannot place call: engine not started")
-            failBeforeCall(now, contact, verification)
+            failBeforeCall(now, contact)
             return
         }
         val target = SipAddresses.normalize(contact.sipAddress)
@@ -586,7 +586,7 @@ class LinphoneEngine(
         val params = c.createCallParams(null)
         if (address == null || params == null) {
             Log.e(TAG, "Cannot place call to ${contact.id}: invalid address or parameters")
-            failBeforeCall(now, contact, verification)
+            failBeforeCall(now, contact)
             return
         }
         if (!verification) rules.recordAttempt(contact.id, now)
@@ -610,7 +610,7 @@ class LinphoneEngine(
             creatingOwnCall = false
         }
         if (call == null) {
-            failBeforeCall(now, contact, verification)
+            failBeforeCall(now, contact)
             return
         }
 
@@ -631,10 +631,9 @@ class LinphoneEngine(
         if (callState in END_STATES) finish(s, callState)
     }
 
-    private fun failBeforeCall(atEpochMs: Long, contact: Contact, verification: Boolean) {
+    private fun failBeforeCall(atEpochMs: Long, contact: Contact) {
         appendLog(atEpochMs, contact, contact.sipAddress, CallDirection.CHILD_TO_CONTACT, CallOutcome.NETWORK_ERROR, 0)
         publishEnded(contact, CallOutcome.NETWORK_ERROR)
-        if (!verification) speak(failedText(contact.displayName))
     }
 
     private fun onConnected(s: Session) {
@@ -662,11 +661,8 @@ class LinphoneEngine(
     }
 
     private fun scheduleDurationLimits(s: Session) {
+        // L'avertissement vocal une minute avant est joue par l'interface (InCallScreen).
         val maxMs = settings.settings.value.maxCallMinutes.coerceAtLeast(1) * 60_000L
-        val warnAtMs = if (maxMs > 60_000L) maxMs - 60_000L else maxMs / 2
-        schedule(s, warnAtMs) {
-            if (!s.isVerification) speak(GOODBYE_SOON_TEXT)
-        }
         schedule(s, maxMs) {
             Log.i(TAG, "Maximum call duration reached")
             s.outcome = s.outcome ?: CallOutcome.COMPLETED
@@ -883,7 +879,6 @@ class LinphoneEngine(
         previewView = null
         refreshVideoViews()
         publishEnded(s.contact, outcome)
-        speakEnd(s, outcome)
     }
 
     private fun outcomeFor(s: Session, state: Call.State?): CallOutcome {
@@ -918,20 +913,6 @@ class LinphoneEngine(
         }, ENDED_DISPLAY_MS)
     }
 
-    private fun speakEnd(s: Session, outcome: CallOutcome) {
-        if (s.isVerification) return
-        val name = s.contact.displayName
-        val text = when {
-            outcome == CallOutcome.NOT_VERIFIED -> NOT_WORKING_TEXT
-            s.direction != CallDirection.CHILD_TO_CONTACT -> null
-            outcome == CallOutcome.NO_ANSWER || outcome == CallOutcome.DECLINED || outcome == CallOutcome.BUSY ->
-                "$name n'a pas répondu, on réessaiera plus tard"
-            outcome == CallOutcome.NETWORK_ERROR -> failedText(name)
-            else -> null
-        } ?: return
-        speak(text)
-    }
-
     // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------
@@ -956,22 +937,6 @@ class LinphoneEngine(
         val host = address.substringAfter('@', "")
         return if (IPV4.matches(host)) address.substringBefore('@') + "@ip-masquee" else address
     }
-
-    private fun speak(text: String) {
-        try {
-            prompts.play(null, text)
-        } catch (t: Throwable) {
-            Log.w(TAG, "Cannot play prompt", t)
-        }
-    }
-
-    private fun denyText(reason: DenyReason, name: String): String = when (reason) {
-        DenyReason.OUTSIDE_CALL_HOURS, DenyReason.PAUSED -> "$name dort, on l'appellera demain"
-        DenyReason.TOO_MANY_ATTEMPTS -> "On a déjà beaucoup appelé $name, on réessaiera plus tard"
-        DenyReason.NOT_WHITELISTED, DenyReason.NOT_PERMITTED, DenyReason.BUSY -> "On ne peut pas appeler $name maintenant"
-    }
-
-    private fun failedText(name: String) = "On n'a pas réussi à appeler $name, on réessaiera plus tard"
 
     private fun clearLinphoneHistory() {
         // Notre historique (CallLogRepository) est la seule trace gardee.
@@ -1043,8 +1008,6 @@ class LinphoneEngine(
         const val ENDED_DISPLAY_MS = 3_000L
         const val FORCE_FINISH_MS = 5_000L
         const val INVALID_ADDRESS = "(adresse invalide)"
-        const val GOODBYE_SOON_TEXT = "On va bientôt dire au revoir"
-        const val NOT_WORKING_TEXT = "L'appel n'a pas marché, on réessaiera plus tard"
 
         /**
          * false (default, docs/securite.md 3.4 as specified): when an open ZRTP gate drops, capture is

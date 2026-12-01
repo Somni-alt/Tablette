@@ -18,7 +18,13 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- Gestionnaire de l'appareil : voir les autres applis pour les masquer et leur refuser
+         camera et micro (docs/securite.md 3.12). Sans elle, rien n'est masque. -->
+    <uses-permission
+        android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
 
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.front" android:required="false" />
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
 
@@ -88,11 +94,13 @@
             </intent-filter>
         </receiver>
 
-        <!-- Connexion SIP permanente. -->
+        <!-- Connexion SIP permanente. systemExempted est permis au gestionnaire de l'appareil
+             (lint ne connait que la condition des alarmes exactes) ; sinon repli sur specialUse. -->
         <service
             android:name=".call.CallService"
             android:exported="false"
-            android:foregroundServiceType="systemExempted|specialUse">
+            android:foregroundServiceType="systemExempted|specialUse"
+            tools:ignore="ForegroundServicePermission">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Maintien de la connexion d'appel d'une tablette familiale dediee" />

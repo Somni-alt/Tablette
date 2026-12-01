@@ -16,11 +16,16 @@ android {
         versionCode = 1
         versionName = "0.1.0-prototype"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // Tab A11 (arm64) et emulateur (x86_64) seulement : APK plus petit.
+        ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
     }
 
     buildTypes {
         debug {
-            // Les versions de debogage peuvent etre retirees du role de gestionnaire (testOnly).
+            // Pour pouvoir retirer le role de gestionnaire (dpm remove-active-admin), installer une
+            // version testOnly : -Pandroid.injected.testOnly=true puis adb install -t (voir README).
             isDebuggable = true
         }
         release {

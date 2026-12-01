@@ -67,6 +67,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import fr.tablette.appels.BuildConfig
 import fr.tablette.appels.admin.BatteryOptimization
 import fr.tablette.appels.admin.DevicePolicyKiosk
+import fr.tablette.appels.call.LinphoneEngine
 import fr.tablette.appels.core.AdminLogEntry
 import fr.tablette.appels.core.AdminSlot
 import fr.tablette.appels.core.AppGraph
@@ -471,13 +472,10 @@ private fun VerifySection(actor: String) {
 
     val mark = { verified: Boolean ->
         val c = callContact
+        // Le moteur met aussi a jour contact.zrtpVerifiedOnce, seulement si ZRTP est bien etabli
+        // sur cet appel de verification : pas de seconde ecriture ici (pas de faux "verifie").
         runCatching { AppGraph.callEngine.markCurrentCallVerified(verified) }
             .onFailure { Log.e(TAG, "markCurrentCallVerified failed", it) }
-        if (c != null) {
-            runCatching {
-                AppGraph.contacts.findById(c.id)?.let { AppGraph.contacts.upsert(it.copy(zrtpVerifiedOnce = verified)) }
-            }
-        }
         adminLog(actor, if (verified) "zrtp_verified" else "zrtp_rejected", c?.let { contactDetails(it) }.orEmpty())
         result = if (verified) {
             "Appareil de ${c?.displayName ?: "ce contact"} marqué comme vérifié. Vous pouvez raccrocher."
@@ -761,10 +759,14 @@ private fun StatusSection(activity: Activity, actor: String) {
     var report by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     var deviceOwner by remember { mutableStateOf(false) }
     var batteryExempt by remember { mutableStateOf(false) }
+    var hardening by remember { mutableStateOf<List<String>>(emptyList()) }
+    var policyErrors by remember { mutableStateOf<List<String>>(emptyList()) }
     val refresh = {
         report = runCatching { AppGraph.kiosk.integrityReport() }.getOrDefault(emptyMap())
         deviceOwner = runCatching { AppGraph.kiosk.isDeviceOwner() }.getOrDefault(false)
         batteryExempt = runCatching { BatteryOptimization.isIgnoring(activity) }.getOrDefault(false)
+        hardening = (AppGraph.callEngine as? LinphoneEngine)?.hardeningViolations.orEmpty()
+        policyErrors = (AppGraph.kiosk as? DevicePolicyKiosk)?.lastErrors.orEmpty()
     }
     // Actualise aussi au retour des Reglages (exemption de batterie).
     LifecycleResumeEffect(Unit) {
@@ -780,6 +782,12 @@ private fun StatusSection(activity: Activity, actor: String) {
             deviceOwner,
         )
         StatusLine("Connexion SIP", registrationLabel(registration), registration == RegistrationState.OK)
+        StatusLine(
+            "Réglages Linphone imposés",
+            if (hardening.isEmpty()) "OK" else "NON : connexion refusée",
+            hardening.isEmpty(),
+        )
+        hardening.forEach { Text("• $it", color = MaterialTheme.colorScheme.error) }
         StatusLine("Exemption d'optimisation de batterie", if (batteryExempt) "oui" else "non", batteryExempt)
         if (!batteryExempt) {
             OutlinedButton(onClick = {
@@ -790,8 +798,13 @@ private fun StatusSection(activity: Activity, actor: String) {
         HorizontalDivider()
         Text("Contrôles du gestionnaire", style = MaterialTheme.typography.titleMedium)
         if (report.isEmpty()) Text("Aucun contrôle disponible.")
-        report.entries.sortedBy { it.key }.forEach { (key, ok) ->
+        // Ordre voulu par le module admin (rapport ordonne).
+        report.entries.forEach { (key, ok) ->
             StatusLine(key, if (ok) "OK" else "NON", ok)
+        }
+        if (policyErrors.isNotEmpty()) {
+            Text("Erreurs de la dernière application des règles", style = MaterialTheme.typography.titleSmall)
+            policyErrors.forEach { Text("• $it", color = MaterialTheme.colorScheme.error) }
         }
         OutlinedButton(onClick = refresh) { Text("Actualiser") }
     }

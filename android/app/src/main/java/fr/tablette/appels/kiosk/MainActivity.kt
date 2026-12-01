@@ -10,8 +10,10 @@ import androidx.activity.compose.setContent
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import fr.tablette.appels.BuildConfig
+import fr.tablette.appels.admin.DevicePolicyKiosk
 import fr.tablette.appels.call.CallService
 import fr.tablette.appels.core.AppGraph
 import fr.tablette.appels.core.CallUiState
@@ -19,7 +21,10 @@ import fr.tablette.appels.ui.AppRoot
 import fr.tablette.appels.ui.NotReadyScreen
 import fr.tablette.appels.ui.TabletteTheme
 import fr.tablette.appels.ui.UserActivity
+import fr.tablette.appels.ui.adminLog
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * The only activity: permanent home screen, kept in lock task mode by the Device Owner.
@@ -49,7 +54,7 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        safely("applyPolicies") { AppGraph.kiosk.applyPolicies() }
+        applyPoliciesInBackground()
         startCallService()
         keepScreenOnDuringCalls()
 
@@ -81,6 +86,27 @@ class MainActivity : ComponentActivity() {
     override fun onUserInteraction() {
         super.onUserInteraction()
         UserActivity.touch()
+    }
+
+    /**
+     * applyPolicies() can block for several seconds on its first run (permission changes for
+     * other apps): run it off the main thread, then lock (it sets the lock task packages).
+     * Errors are written to the admin log, once per distinct set.
+     */
+    private fun applyPoliciesInBackground() {
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                safely("applyPolicies") { AppGraph.kiosk.applyPolicies() }
+            }
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                safely("enterLockTask") { AppGraph.kiosk.enterLockTask(this@MainActivity) }
+            }
+            val errors = (AppGraph.kiosk as? DevicePolicyKiosk)?.lastErrors.orEmpty()
+            if (errors.isNotEmpty() && errors != lastLoggedPolicyErrors) {
+                lastLoggedPolicyErrors = errors
+                adminLog("système", "règles du gestionnaire en échec", errors.joinToString(" ; "))
+            }
+        }
     }
 
     private fun startCallService() {
@@ -122,5 +148,9 @@ class MainActivity : ComponentActivity() {
 
     private companion object {
         const val TAG = "Tablette/Main"
+
+        /** Avoids writing the same policy errors to the admin log at every activity start. */
+        @Volatile
+        var lastLoggedPolicyErrors: List<String> = emptyList()
     }
 }

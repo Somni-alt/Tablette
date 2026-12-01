@@ -29,8 +29,15 @@ object LinphoneHardening {
     /** LC_SIP_TRANSPORT_DONTBIND : outgoing connections only, no listening socket. */
     const val TLS_PORT_DONTBIND = -2
 
-    /** LC_SIP_TRANSPORT_RANDOM : fallback only if DONTBIND is refused (listens on a random port). */
+    /** LC_SIP_TRANSPORT_RANDOM : listens on a random port. Refused unless ALLOW_RANDOM_TLS_PORT. */
     const val TLS_PORT_RANDOM = -1
+
+    /**
+     * false (default, docs/securite.md 3.3 and CLAUDE.md): no listening port at all. If the SDK
+     * refuses DONTBIND, verify() reports a violation and the engine stays offline (safe failure).
+     * true: local debugging only, if DONTBIND turns out to be refused on the device. Never commit.
+     */
+    const val ALLOW_RANDOM_TLS_PORT = false
 
     const val STUN_SERVER = "stun.linphone.org"
 
@@ -162,8 +169,12 @@ object LinphoneHardening {
         transports.setTlsPort(TLS_PORT_DONTBIND)
         val rc = core.setTransports(transports)
         if (rc == 0 && core.getTransports().getTlsPort() == TLS_PORT_DONTBIND) return emptyList()
+        if (!ALLOW_RANDOM_TLS_PORT) {
+            // Pas de repli : verify() signalera la violation et le moteur restera hors ligne.
+            return listOf("TLS DONTBIND (-2) refused (rc=$rc): registration blocked")
+        }
 
-        // Repli : port TLS aleatoire. A signaler, car la tablette ecoute alors sur un port.
+        // Repli de debogage seulement : la tablette ecoute alors sur un port aleatoire.
         transports.setTlsPort(TLS_PORT_RANDOM)
         core.setTransports(transports)
         return listOf("TLS DONTBIND (-2) refused (rc=$rc), fell back to a random TLS port (-1)")
@@ -199,9 +210,8 @@ object LinphoneHardening {
         if (transports.getUdpPort() != 0) violations += "UDP transport is enabled"
         if (transports.getTcpPort() != 0) violations += "TCP transport is enabled"
         val tls = transports.getTlsPort()
-        if (tls != TLS_PORT_DONTBIND && tls != TLS_PORT_RANDOM) {
-            violations += "TLS listens on a fixed port ($tls)"
-        }
+        val tlsOk = tls == TLS_PORT_DONTBIND || (ALLOW_RANDOM_TLS_PORT && tls == TLS_PORT_RANDOM)
+        if (!tlsOk) violations += "TLS transport listens on a port ($tls), expected DONTBIND (-2)"
         return violations
     }
 }

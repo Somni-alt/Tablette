@@ -1,6 +1,6 @@
 # Tablette d'appels pour [Prénom] : architecture (version Linphone)
 
-Version du 1er décembre 2026. Elle remplace la version précédente (LiveKit, Supabase et application Expo), abandonnée pour son coût et sa complexité. Les mesures de sécurité et les tests sont détaillés dans `securite-tablette.md`, qui fait partie de ce document.
+Version du 1er décembre 2026. Elle remplace la version précédente (LiveKit, Supabase et application Expo), abandonnée pour son coût et sa complexité. Les mesures de sécurité et les tests sont détaillés dans `securite.md`, qui fait partie de ce document.
 
 ---
 
@@ -72,7 +72,7 @@ La 5G n'apporte rien : un appel vidéo à deux tient largement en 4G, et la 5G t
 
 ### 4.2 Kiosque et verrouillage
 
-L'application est le gestionnaire de l'appareil. Elle démarre seule, reste au premier plan et bloque tout le reste. La liste complète des réglages, ce qu'il ne faut jamais faire et les réglages Samsung à couper sont dans `securite-tablette.md` (sections 3.5, 3.8 et 3.12). Les points clés :
+L'application est le gestionnaire de l'appareil. Elle démarre seule, reste au premier plan et bloque tout le reste. La liste complète des réglages, ce qu'il ne faut jamais faire et les réglages Samsung à couper sont dans `securite.md` (sections 3.5, 3.8 et 3.12). Les points clés :
 
 - mode verrouillé sans aucune fonction système (`LOCK_TASK_FEATURE_NONE`, ou `SYSTEM_INFO` si l'indicateur de caméra d'Android s'affiche) ;
 - écran d'accueil permanent, démarrage direct sur l'application ;
@@ -87,7 +87,7 @@ L'application est le gestionnaire de l'appareil. Elle démarre seule, reste au p
 
 **Connexion permanente :** un service de premier plan de type `systemExempted` (autorisé pour un gestionnaire d'appareil) maintient l'enregistrement TLS. Il démarre depuis l'activité d'accueil, jamais depuis `BOOT_COMPLETED`. Il se reconnecte à chaque changement de réseau. La tablette est exemptée de l'optimisation de batterie et reste sur son socle de charge.
 
-**Réglages imposés :** ceux de la section 3.3 de `securite-tablette.md`, écrits en dur et vérifiés à chaque démarrage. Les points essentiels :
+**Réglages imposés :** ceux de la section 3.3 de `securite.md`, écrits en dur et vérifiés à chaque démarrage. Les points essentiels :
 - ZRTP obligatoire ;
 - jamais de suivi automatique d'un transfert, jamais de décroché automatique ;
 - pas de média avant le décroché ;
@@ -152,7 +152,7 @@ Ce qu'on y fait :
 - ouvrir le tableau de bord de confidentialité d'Android ;
 - passer en mode maintenance (sortie temporaire du kiosque).
 
-Toute modification qui élargit l'accès (nouveau contact, nouvelle vérification, nouvelles heures) demande l'accord du parent qui a l'enfant, une fois la mère administratrice. Les détails sont dans `securite-tablette.md`, section 3.10.
+Toute modification qui élargit l'accès (nouveau contact, nouvelle vérification, nouvelles heures) demande l'accord du parent qui a l'enfant, une fois la mère administratrice. Les détails sont dans `securite.md`, section 3.10.
 
 ### 4.7 Mises à jour
 
@@ -225,7 +225,7 @@ Jamais d'enregistrement d'appel, de capture vidéo, d'adresse IP, de nom de rés
 
 ## 8. Gouvernance à deux parents
 
-Le détail est dans `securite-tablette.md`, section 5. En résumé :
+Le détail est dans `securite.md`, section 5. En résumé :
 
 - la tablette n'entre pas chez la mère avant son accord écrit et la recette commune des tests ;
 - chacun a son code, et le parent qui a l'enfant approuve tout élargissement et toute mise à jour chez lui ;
@@ -250,7 +250,7 @@ Elle est reportée. Elle demande un canal à distance que cette version n'a pas,
 5. Installer l'application par câble (`adb install`), puis la déclarer gestionnaire de l'appareil (`adb shell dpm set-device-owner <paquet>/.admin.KidDeviceAdminReceiver`). Plus tard, un QR code de provisionnement remplacera cette étape.
 6. Au premier lancement, l'application applique toutes les règles. Le parent crée son code administrateur et saisit le compte SIP de la tablette.
 7. Ajouter les contacts, leurs photos et leurs annonces, puis faire les vérifications en face à face.
-8. Passer les tests de `securite-tablette.md` (section 6).
+8. Passer les tests de `securite.md` (section 6).
 9. Mettre la coque, le cache de la caméra et le verre trempé, et poser la tablette sur son socle dans la pièce commune.
 
 ---
@@ -276,7 +276,7 @@ tablette/
 ```
 
 **Règles à écrire dans CLAUDE.md :**
-- les appels interdits de la section 3.2 de `securite-tablette.md` ;
+- les appels interdits des sections 3.8 et 3.12 de `securite.md` (et 4.2 ci-dessus) ;
 - les réglages Linphone imposés de la section 3.3, et l'interdiction de copier le code de l'application officielle linphone-android ;
 - jamais de décroché automatique, caméra et micro seulement après l'appui ;
 - aucun texte qui porte seul une information sur l'écran de l'enfant ;
@@ -311,7 +311,7 @@ Le kiosque complet, l'interface de l'enfant avec les mots en gros, le mode admin
 
 ### Étape 3 : sécurité, environ 2 semaines
 
-Les mesures et les tests T0 à T17 de `securite-tablette.md`, la mise à jour approuvée par code et le mode sans échec.
+Les mesures et les tests T0 à T17 de `securite.md`, la mise à jour approuvée par code et le mode sans échec.
 
 ### Étape 4 : présentation à la mère
 
@@ -345,7 +345,7 @@ Au plus tôt, dès que les appels fonctionnent, parce que ta fille en parlera ch
 - **La sonnerie de la tablette** dépend d'une connexion permanente, que la gestion de batterie de Samsung peut couper. Le prototype le vérifie, et le socle de charge réduit le risque.
 - **Les appels en 4G** peuvent nécessiter un relais réseau.
 - **Notre propre code**, écrit avec un assistant IA, reste le risque technique principal. Les réglages imposés et les tests le maîtrisent.
-- **La confiance entre les parents :** voir la section 8 et `securite-tablette.md`.
+- **La confiance entre les parents :** voir la section 8 et `securite.md`.
 - **L'installation chez les grands-parents** demande un peu d'accompagnement : création du compte, QR code et vérification en personne.
 
 ---
