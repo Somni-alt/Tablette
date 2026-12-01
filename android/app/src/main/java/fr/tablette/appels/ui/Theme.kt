@@ -44,7 +44,10 @@ object KidColors {
  */
 val WordFont: FontFamily = FontFamily.SansSerif
 
-/** Minimum size of the child's main buttons. About 40 mm on the Tab A11 (wider when space allows). */
+/**
+ * Minimum size of the child's main buttons: 40 mm or more on an 8.7-inch tablet, depending on the
+ * display density setting. Big buttons usually take 80 % of their area, which is much larger.
+ */
 val MinChildTarget = 240.dp
 
 private val AdminColors = lightColorScheme(

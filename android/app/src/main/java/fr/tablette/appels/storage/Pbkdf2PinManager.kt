@@ -32,11 +32,24 @@ interface PinStore {
     fun write(state: PinState)
 }
 
-/** Stores the PIN state in "pins.json" (app-private storage). */
+/**
+ * Stores the PIN state in "pins.json" (app-private storage).
+ * Kept in memory after the first read: the PIN screen polls the lockout often.
+ */
 class FilePinStore(dir: File) : PinStore {
     private val store = JsonFileStore(File(dir, "pins.json"), PinState.serializer()) { PinState() }
-    override fun read(): PinState = store.load()
-    override fun write(state: PinState) = store.save(state)
+
+    @Volatile
+    private var cached: PinState? = null
+
+    @Synchronized
+    override fun read(): PinState = cached ?: store.load().also { cached = it }
+
+    @Synchronized
+    override fun write(state: PinState) {
+        store.save(state) // en cas d'echec d'ecriture, le cache garde l'ancien etat
+        cached = state
+    }
 }
 
 /**

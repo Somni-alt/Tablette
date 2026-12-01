@@ -159,7 +159,8 @@ class PromptPlayerImpl(context: Context) : PromptPlayer {
                 main.post { onUtteranceFinished(utteranceId) }
             }
 
-            @Deprecated("Deprecated in Java")
+            // Seule methode d'erreur abstraite ; onError(id, code) l'appelle par defaut.
+            @Suppress("OVERRIDE_DEPRECATION")
             override fun onError(utteranceId: String?) {
                 main.post { onUtteranceFinished(utteranceId) }
             }

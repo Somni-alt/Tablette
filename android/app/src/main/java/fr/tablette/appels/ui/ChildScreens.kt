@@ -433,7 +433,8 @@ private fun ConfirmScreen(
                 callPart(Modifier.weight(1f).fillMaxWidth())
             }
         }
-        BackButton(onClick = onBack, modifier = Modifier.align(Alignment.BottomStart))
+        // Decale du coin pour ne pas tomber dans la zone du geste cache (72 dp).
+        BackButton(onClick = onBack, modifier = Modifier.align(Alignment.BottomStart).padding(start = 16.dp, bottom = 16.dp))
     }
 }
 
