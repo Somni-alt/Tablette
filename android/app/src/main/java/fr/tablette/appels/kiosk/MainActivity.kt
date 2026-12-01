@@ -1,6 +1,7 @@
 package fr.tablette.appels.kiosk
 
 import android.content.Intent
+import android.media.AudioManager
 import android.os.Bundle
 import android.util.Log
 import android.view.WindowManager
@@ -117,7 +118,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** FLAG_KEEP_SCREEN_ON only during Outgoing / Incoming / Verifying / InCall. */
+    /**
+     * FLAG_KEEP_SCREEN_ON only during Outgoing / Incoming / Verifying / InCall.
+     * Volume keys drive the call stream once the call is picked up (Linphone plays call audio as
+     * voice communication; without androidx.media the SDK does not switch the audio mode itself).
+     */
     private fun keepScreenOnDuringCalls() {
         lifecycleScope.launch {
             AppGraph.callEngine.state.collect { state ->
@@ -128,6 +133,10 @@ class MainActivity : ComponentActivity() {
                 } else {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
+                val pickedUp = state is CallUiState.Outgoing || state is CallUiState.Verifying ||
+                    state is CallUiState.InCall
+                volumeControlStream =
+                    if (pickedUp) AudioManager.STREAM_VOICE_CALL else AudioManager.USE_DEFAULT_STREAM_TYPE
             }
         }
     }

@@ -19,8 +19,11 @@ internal val storageJson: Json = Json {
 /**
  * Stores one value of type [T] in a JSON file, in app-private storage.
  *
- * - [load] returns [default] when the file is missing or unreadable (a corrupt file is
- *   kept aside as "<name>.bad" so that it can be inspected, never silently destroyed).
+ * - [load] returns [default] when the file is missing (first run).
+ * - [load] returns [unreadable] when the file cannot be decoded (a corrupt file is kept aside as
+ *   "<name>.bad" so that it can be inspected, never silently destroyed), and also later when the
+ *   file is missing but "<name>.bad" exists. [unreadable] defaults to [default]; a store that must
+ *   fail closed (PINs, call hours) gives a stricter value, or throws.
  * - [save] is atomic: write to a temporary file, fsync, then rename over the target.
  *   A crash during save leaves either the old file or the new one, never half of one.
  *
@@ -29,20 +32,28 @@ internal val storageJson: Json = Json {
 class JsonFileStore<T>(
     private val file: File,
     private val serializer: KSerializer<T>,
+    unreadable: (() -> T)? = null,
     private val default: () -> T,
 ) {
+    private val unreadable: () -> T = unreadable ?: default
     private val lock = Any()
 
+    private val badFile: File get() = File(file.absoluteFile.parentFile, file.name + ".bad")
+
     fun load(): T = synchronized(lock) {
-        if (!file.exists()) return default()
-        try {
+        if (!file.exists()) {
+            // Fichier illisible mis de cote lors d'un demarrage precedent : pas un premier demarrage.
+            return if (badFile.exists()) unreadable() else default()
+        }
+        val decoded = try {
             storageJson.decodeFromString(serializer, file.readText(Charsets.UTF_8))
         } catch (e: Exception) {
             // Ne jamais journaliser le contenu : seulement le nom du fichier et le type d'erreur.
-            Log.e(TAG, "Unreadable ${file.name} (${e.javaClass.simpleName}), using defaults")
+            Log.e(TAG, "Unreadable ${file.name} (${e.javaClass.simpleName}), using the fallback value")
             keepCorruptCopy()
-            default()
+            return unreadable()
         }
+        decoded
     }
 
     /** Writes [value] atomically. Throws [IOException] if the disk write fails. */
@@ -74,8 +85,7 @@ class JsonFileStore<T>(
 
     private fun keepCorruptCopy() {
         try {
-            val bad = File(file.absoluteFile.parentFile, file.name + ".bad")
-            Files.move(file.toPath(), bad.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            Files.move(file.toPath(), badFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
         } catch (e: Exception) {
             Log.w(TAG, "Cannot move aside corrupt ${file.name} (${e.javaClass.simpleName})")
         }

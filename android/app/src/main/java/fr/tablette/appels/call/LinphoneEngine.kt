@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.linphone.core.Account
+import org.linphone.core.AudioDevice
 import org.linphone.core.Call
 import org.linphone.core.Core
 import org.linphone.core.CoreListenerStub
@@ -35,6 +36,7 @@ import org.linphone.core.LogLevel
 import org.linphone.core.MediaEncryption
 import org.linphone.core.Reason
 import org.linphone.core.TransportType
+import org.linphone.core.ZrtpPeerStatus
 import java.io.File
 import org.linphone.core.RegistrationState as LinphoneRegistrationState
 
@@ -47,6 +49,11 @@ import org.linphone.core.RegistrationState as LinphoneRegistrationState
  * - unknown or denied callers are declined with 480 before any ringing;
  * - after the tap, camera, microphone, speaker and remote video stay closed until the
  *   ZRTP gate (ZrtpGate) opens for THIS call; any later drop closes everything and hangs up;
+ * - the contact is re-read at every evaluation: removed, address changed, right withdrawn or no
+ *   longer verified (Contact.zrtpVerifiedOnce) closes everything and hangs up;
+ * - capture is open only in StreamsRunning: any other state (update, pause, resume...) closes it
+ *   at once, and it reopens only at the next StreamsRunning if the gate still passes with the
+ *   same SAS as when it first opened;
  * - every end of call blocks capture again (MediaGuard) and writes a CallLogEntry (no IP).
  *
  * The engine never speaks to the child: the UI (ui/ChildScreens.kt, ui/Labels.kt) owns every
@@ -68,16 +75,24 @@ class LinphoneEngine(
 
     private val main = Handler(Looper.getMainLooper())
 
+    /** Addresses that left the whitelist (see retireAddress). No secret here. */
+    private val trustPrefs = context.getSharedPreferences(TRUST_PREFS, Context.MODE_PRIVATE)
+
     private val _state = MutableStateFlow<CallUiState>(CallUiState.Idle)
     override val state: StateFlow<CallUiState> = _state.asStateFlow()
 
     private val _registration = MutableStateFlow(RegistrationState.NONE)
     override val registration: StateFlow<RegistrationState> = _registration.asStateFlow()
 
-    /** Hardening violations found at the last start (empty = OK). For the admin integrity screen. */
+    /** Hardening violations found at the last start, core and account (empty = OK). For the admin screen. */
+    val hardeningViolations: List<String>
+        get() = coreViolations + accountViolations
+
     @Volatile
-    var hardeningViolations: List<String> = emptyList()
-        private set
+    private var coreViolations: List<String> = emptyList()
+
+    @Volatile
+    private var accountViolations: List<String> = emptyList()
 
     /** Non-fatal hardening notes, for example the TLS DONTBIND fallback. */
     @Volatile
@@ -116,6 +131,12 @@ class LinphoneEngine(
         /** Last value reported by onCallEncryptionChanged for THIS call. */
         var encryptionOn = false
         var gateOpen = false
+
+        /** SAS of this call when the gate first opened: a different SAS later = new ZRTP session. */
+        var openedToken: String? = null
+
+        /** The gate was open, a state change closed capture: reopen only at the next StreamsRunning. */
+        var reopenPending = false
         var outcome: CallOutcome? = null
         var ended = false
         var ringTimeout: Runnable? = null
@@ -181,28 +202,30 @@ class LinphoneEngine(
     }
 
     override fun stop() {
-        onMain {
-            current?.let { s ->
-                s.outcome = s.outcome ?: CallOutcome.CANCELLED
-                closeCapture(s)
-                safeTerminate(s.call)
-                finish(s, null)
-            }
-            mediaGuard.blockCapture()
-            ringer.stop()
-            core?.let { c ->
-                c.removeListener(listener)
-                try {
-                    c.stop()
-                } catch (t: Throwable) {
-                    Log.w(TAG, "core.stop() failed", t)
-                }
-            }
-            core = null
-            coreStarted = false
-            accountConfigured = false
-            _registration.value = RegistrationState.NONE
+        onMain { stopInternal() }
+    }
+
+    private fun stopInternal() {
+        current?.let { s ->
+            s.outcome = s.outcome ?: CallOutcome.CANCELLED
+            closeCapture(s)
+            safeTerminate(s.call)
+            finish(s, null)
         }
+        mediaGuard.blockCapture()
+        ringer.stop()
+        core?.let { c ->
+            c.removeListener(listener)
+            try {
+                c.stop()
+            } catch (t: Throwable) {
+                Log.w(TAG, "core.stop() failed", t)
+            }
+        }
+        core = null
+        coreStarted = false
+        accountConfigured = false
+        _registration.value = RegistrationState.NONE
     }
 
     override fun placeCall(contact: Contact) {
@@ -231,6 +254,16 @@ class LinphoneEngine(
             }
             ringer.stop()
             s.ringTimeout?.let { main.removeCallbacks(it) }
+            // Contact retire, adresse changee ou droit retire pendant la sonnerie : on refuse.
+            val stored = contacts.findById(s.contact.id)
+            if (!ContactCheck.stillAllowed(stored, remoteAddressOf(call), s.direction, false) ||
+                stored?.zrtpVerifiedOnce != true
+            ) {
+                Log.w(TAG, "answer() refused: contact no longer allowed or verified")
+                s.outcome = CallOutcome.NOT_VERIFIED
+                declineCall(s, Reason.TemporarilyUnavailable)
+                return@onMain
+            }
             s.childTapped = true
 
             // Avant le decroche : tout reste ferme (verrous systeme, micro, haut-parleur, camera).
@@ -301,21 +334,144 @@ class LinphoneEngine(
                 Log.w(TAG, "markCurrentCallVerified ignored: not a verification call")
                 return@onMain
             }
-            val call = s.call
-            val zrtpReady = s.encryptionOn &&
-                call.getCurrentParams().getMediaEncryption() == MediaEncryption.ZRTP &&
-                call.getAuthenticationToken() != null
-            if (verified && !zrtpReady) {
-                Log.w(TAG, "markCurrentCallVerified(true) ignored: ZRTP not established")
+            finishVerification(s, verified, setFlag = true)
+        }
+    }
+
+    /** The two halves of the SAS, as shown by current Linphone apps (split SAS), or null. */
+    data class SplitSas(
+        /** The tablet's half: the parent reads it aloud to the contact. */
+        val local: String,
+        /** Four candidates, one of which is the half shown on the contact's phone. */
+        val remoteChoices: List<String>,
+    )
+
+    /** Split SAS of the current verification call, or null (no call, not ZRTP yet, old SDK behaviour). */
+    fun splitAuthTokens(): SplitSas? {
+        val s = current ?: return null
+        if (s.ended || !s.isVerification || !s.encryptionOn) return null
+        return try {
+            val local = s.call.getLocalAuthenticationToken()
+            val choices = s.call.getRemoteAuthenticationTokens()?.filterNotNull()?.filter { it.isNotBlank() }.orEmpty()
+            if (local.isNullOrBlank() || choices.isEmpty()) null else SplitSas(local, choices)
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Admin verification with the split SAS: the parent touched the half the contact read aloud
+     * ([choice]), or "none of these" (null). Linphone checks the choice itself; the contact is marked
+     * verified only if Linphone then reports the SAS of THIS call as verified.
+     */
+    fun selectRemoteAuthToken(choice: String?) {
+        onMain {
+            val s = current ?: return@onMain
+            if (!s.isVerification || s.ended) {
+                Log.w(TAG, "selectRemoteAuthToken ignored: not a verification call")
                 return@onMain
             }
-            if (zrtpReady) call.setAuthenticationTokenVerified(verified)
-            contacts.findById(s.contact.id)?.let { contacts.upsert(it.copy(zrtpVerifiedOnce = verified)) }
-            Log.i(TAG, "Contact ${s.contact.id} marked verified=$verified")
-            s.outcome = CallOutcome.COMPLETED
-            closeCapture(s)
-            terminate(s)
+            if (choice == null) {
+                finishVerification(s, verified = false, setFlag = true)
+                return@onMain
+            }
+            if (!isZrtpReady(s)) {
+                Log.w(TAG, "selectRemoteAuthToken ignored: ZRTP not established")
+                return@onMain
+            }
+            s.call.checkAuthenticationTokenSelected(choice)
+            val verified = s.call.getAuthenticationTokenVerified()
+            // Le SDK a deja positionne le drapeau du cache : ne pas le reecrire.
+            finishVerification(s, verified, setFlag = false)
         }
+    }
+
+    private fun isZrtpReady(s: Session): Boolean =
+        s.encryptionOn &&
+            s.call.getCurrentParams().getMediaEncryption() == MediaEncryption.ZRTP &&
+            s.call.getAuthenticationToken() != null
+
+    /** Ends a verification call: ZRTP cache flag (if [setFlag]), contact flag, hang up. */
+    private fun finishVerification(s: Session, verified: Boolean, setFlag: Boolean) {
+        val zrtpReady = isZrtpReady(s)
+        if (verified && !zrtpReady) {
+            Log.w(TAG, "Verification ignored: ZRTP not established")
+            return
+        }
+        if (setFlag && zrtpReady) s.call.setAuthenticationTokenVerified(verified)
+        contacts.findById(s.contact.id)?.let { contacts.upsert(it.copy(zrtpVerifiedOnce = verified)) }
+        Log.i(TAG, "Contact ${s.contact.id} marked verified=$verified")
+        s.outcome = if (verified) CallOutcome.COMPLETED else CallOutcome.NOT_VERIFIED
+        closeCapture(s)
+        terminate(s)
+    }
+
+    // -----------------------------------------------------------------------
+    // Verified devices (ZRTP cache)
+    // -----------------------------------------------------------------------
+
+    /**
+     * Forgets every device verified in person: ends any call, stops the core, deletes Linphone's ZRTP
+     * cache, clears Contact.zrtpVerifiedOnce on every contact, then restarts. Use it when a contact's
+     * phone is lost or stolen, and before trusting an address that was already used (see
+     * [mustForgetBeforeTrusting]). The ZRTP API has no way to forget one device only.
+     * Main thread only (admin screens). Returns false if the cache file could not be deleted.
+     */
+    fun forgetVerifiedDevices(): Boolean {
+        check(Looper.myLooper() == Looper.getMainLooper()) { "forgetVerifiedDevices: main thread only" }
+        var deleted = false
+        try {
+            stopInternal()
+            deleted = deleteZrtpCache()
+            for (c in contacts.contacts.value) {
+                if (c.zrtpVerifiedOnce) contacts.upsert(c.copy(zrtpVerifiedOnce = false))
+            }
+            if (deleted) trustPrefs.edit().remove(KEY_RETIRED).apply()
+        } catch (t: Throwable) {
+            Log.e(TAG, "forgetVerifiedDevices failed", t)
+            mediaGuard.blockCapture()
+        }
+        start()
+        return deleted
+    }
+
+    /**
+     * Remembers that [sipAddress] left the whitelist (contact removed or address changed). The ZRTP
+     * cache may still trust a device for it: if it comes back, every device must be forgotten first.
+     */
+    fun retireAddress(sipAddress: String) {
+        val normalized = SipAddresses.normalize(sipAddress) ?: return
+        val retired = trustPrefs.getStringSet(KEY_RETIRED, emptySet()).orEmpty()
+        trustPrefs.edit().putStringSet(KEY_RETIRED, retired + normalized).apply()
+    }
+
+    /**
+     * True if [sipAddress] may still be trusted by an old device in the ZRTP cache: it left the
+     * whitelist before, or the cache already knows it (or the cache cannot be read).
+     * Then [forgetVerifiedDevices] must run before this address is (re)added to the whitelist.
+     */
+    fun mustForgetBeforeTrusting(sipAddress: String): Boolean {
+        val normalized = SipAddresses.normalize(sipAddress) ?: return true
+        if (normalized in trustPrefs.getStringSet(KEY_RETIRED, emptySet()).orEmpty()) return true
+        // Sans moteur demarre, le cache ne peut pas etre interroge : seul un cache absent est sur.
+        val c = core ?: return zrtpCacheFiles().any { it.exists() }
+        return try {
+            c.getZrtpStatus(normalized) != ZrtpPeerStatus.Unknown
+        } catch (t: Throwable) {
+            true
+        }
+    }
+
+    private fun zrtpCacheFiles(): List<File> =
+        listOf("", "-journal", "-wal", "-shm").map { File(context.filesDir, ZRTP_CACHE_FILE + it) }
+
+    private fun deleteZrtpCache(): Boolean {
+        var ok = true
+        for (f in zrtpCacheFiles()) {
+            if (f.exists() && !f.delete()) ok = false
+        }
+        Log.i(TAG, "ZRTP cache deleted: $ok")
+        return ok
     }
 
     // -----------------------------------------------------------------------
@@ -346,7 +502,7 @@ class LinphoneEngine(
 
         hardeningNotes = LinphoneHardening.apply(c, factory)
         hardeningNotes.forEach { Log.w(TAG, "Hardening note: $it") }
-        if (!checkHardening(c)) return
+        if (!checkHardening(c, started = false)) return
 
         c.addListener(listener)
         if (c.start() != 0) {
@@ -355,21 +511,26 @@ class LinphoneEngine(
             return
         }
         coreStarted = true
+        // start() relit la configuration : on remet ce qu'elle a pu retablir (sonnerie, User-Agent).
+        val afterStartNotes = LinphoneHardening.reapplyAfterStart(c)
+        afterStartNotes.forEach { Log.w(TAG, "Hardening note: $it") }
+        hardeningNotes = hardeningNotes + afterStartNotes
         // Seconde verification : start() relit la configuration.
-        if (!checkHardening(c)) {
+        if (!checkHardening(c, started = true)) {
             c.removeListener(listener)
             c.stop()
             coreStarted = false
             return
         }
         selectFrontCamera(c)
+        selectDefaultOutput(c)
         configureAccount(c)
         clearLinphoneHistory()
     }
 
-    private fun checkHardening(c: Core): Boolean {
-        val violations = LinphoneHardening.verify(c)
-        hardeningViolations = violations
+    private fun checkHardening(c: Core, started: Boolean): Boolean {
+        val violations = LinphoneHardening.verify(c, started)
+        coreViolations = violations
         if (violations.isEmpty()) return true
         violations.forEach { Log.e(TAG, "Hardening violation: $it") }
         _registration.value = RegistrationState.FAILED
@@ -421,10 +582,24 @@ class LinphoneEngine(
         params.setPushNotificationAllowed(false)
         params.setRemotePushNotificationAllowed(false)
         params.setQualityReportingEnabled(false)
+        params.setMwiServerAddress(null)
+        params.setVoicemailAddress(null)
+        params.setLimeServerUrl(null)
+        params.setConferenceFactoryAddress(null)
+        params.setAudioVideoConferenceFactoryAddress(null)
         c.addAuthInfo(factory.createAuthInfo(cfg.username, null, cfg.password, null, null, cfg.domain))
         val account = c.createAccount(params)
         if (c.addAccount(account) != 0) {
             Log.e(TAG, "addAccount failed")
+            _registration.value = RegistrationState.FAILED
+            return
+        }
+        // Reglages du compte relus apres l'ajout (securite 3.3) : refus de s'enregistrer si l'un differe.
+        accountViolations = LinphoneHardening.verifyAccount(account)
+        if (accountViolations.isNotEmpty()) {
+            accountViolations.forEach { Log.e(TAG, "Account hardening violation: $it") }
+            c.clearAccounts()
+            c.clearAllAuthInfo()
             _registration.value = RegistrationState.FAILED
             return
         }
@@ -454,7 +629,10 @@ class LinphoneEngine(
             Call.State.Referred -> Log.w(TAG, "REFER received on the current call: ignored")
             else -> Unit
         }
-        // Reevaluation a chaque changement d'etat (mise a jour, reprise, pause...).
+        // Porte fermee : coupures Linphone reappliquees a chaque etat (flux reconstruits, reprise...).
+        if (!s.gateOpen) muteCall(s.call)
+        // Reevaluation a chaque changement d'etat (mise a jour, reprise, pause...) : hors
+        // StreamsRunning, evaluateGate coupe tout.
         evaluateGate(s)
     }
 
@@ -510,6 +688,11 @@ class LinphoneEngine(
         }
         if (busy) {
             refuseIncoming(call, address, contact, Reason.Busy, CallOutcome.BUSY, "busy")
+            return
+        }
+        // Contact pas (ou plus) verifie en personne : la porte refuserait l'appel, on ne sonne pas.
+        if (!contact.zrtpVerifiedOnce) {
+            refuseIncoming(call, address, contact, Reason.TemporarilyUnavailable, CallOutcome.NOT_VERIFIED, "not verified")
             return
         }
 
@@ -571,6 +754,13 @@ class LinphoneEngine(
                 Log.i(TAG, "Outgoing call to ${contact.id} denied: ${decision.reason}")
                 appendLog(now, contact, contact.sipAddress, CallDirection.CHILD_TO_CONTACT, CallOutcome.DENIED_BY_RULES, 0)
                 publishEnded(contact, CallOutcome.DENIED_BY_RULES)
+                return
+            }
+            // Contact pas (ou plus) verifie en personne : la porte refuserait l'appel, on n'appelle pas.
+            if (contacts.findById(contact.id)?.zrtpVerifiedOnce != true) {
+                Log.i(TAG, "Outgoing call to ${contact.id} refused: device not verified")
+                appendLog(now, contact, contact.sipAddress, CallDirection.CHILD_TO_CONTACT, CallOutcome.NOT_VERIFIED, 0)
+                publishEnded(contact, CallOutcome.NOT_VERIFIED)
                 return
             }
         }
@@ -678,6 +868,9 @@ class LinphoneEngine(
     private fun evaluateGate(s: Session) {
         if (s.ended || !s.answered || !s.childTapped || current !== s) return
         val call = s.call
+        val token = call.getAuthenticationToken()
+        // Contact relu a chaque evaluation : jamais la copie gardee au debut de l'appel.
+        val stored = contacts.findById(s.contact.id)
         val input = GateInput(
             isZrtp = s.encryptionOn && call.getCurrentParams().getMediaEncryption() == MediaEncryption.ZRTP,
             sasVerified = call.getAuthenticationTokenVerified(),
@@ -685,25 +878,43 @@ class LinphoneEngine(
             elapsedMs = SystemClock.elapsedRealtime() - s.gateStartElapsed,
             timeoutMs = gateTimeoutMs(),
             isVerificationCall = s.isVerification,
+            contactAllowed = ContactCheck.stillAllowed(stored, remoteAddressOf(call), s.direction, s.isVerification),
+            contactVerified = stored?.zrtpVerifiedOnce == true,
+            sasChanged = s.openedToken != null && token != s.openedToken,
         )
         val decision = ZrtpGate.decide(input)
+        val streamsRunning = call.getState() == Call.State.StreamsRunning
         when {
-            decision == GateDecision.OPEN -> if (!s.gateOpen) openCapture(s)
-            s.gateOpen -> onGateDropped(s, input)
+            decision == GateDecision.OPEN && streamsRunning -> if (!s.gateOpen) openCapture(s, token)
+            decision == GateDecision.OPEN -> {
+                // Mise a jour, pause, reprise... : tout couper tout de suite (securite 3.4), rouvrir
+                // seulement au prochain StreamsRunning si la porte passe encore avec le meme code.
+                if (s.gateOpen) {
+                    Log.i(TAG, "Call state ${call.getState()}: capture closed until streams run again")
+                    closeCapture(s)
+                    s.reopenPending = true
+                } else {
+                    muteCall(call)
+                }
+            }
+            s.gateOpen || s.reopenPending -> onGateDropped(s, input)
             decision == GateDecision.REJECT -> rejectCall(s, input)
-            else -> Unit // WAIT
+            else -> muteCall(call) // WAIT : tout reste ferme, coupures reappliquees
         }
     }
 
     /** The gate was open and is not any more: cut everything at once (securite 3.4, T7). */
     private fun onGateDropped(s: Session, input: GateInput) {
         closeCapture(s)
-        if (!REGATE_INSTEAD_OF_HANGUP || input.cacheMismatch) {
+        // Incoherence du cache, contact retire ou plus verifie : jamais de seconde chance.
+        if (!REGATE_INSTEAD_OF_HANGUP || input.cacheMismatch || !input.contactAllowed || !input.contactVerified) {
             rejectCall(s, input)
             return
         }
         // Mode optionnel : capture deja coupee, nouvelle verification dans le delai de la porte.
         Log.w(TAG, "ZRTP gate dropped: capture closed, verifying again")
+        s.reopenPending = false
+        s.openedToken = null // le code sera de nouveau epingle a la reouverture
         s.gateStartElapsed = SystemClock.elapsedRealtime()
         _state.value = CallUiState.Verifying(s.contact, s.direction)
     }
@@ -712,7 +923,8 @@ class LinphoneEngine(
         Log.w(
             TAG,
             "ZRTP gate closed the call (zrtp=${input.isZrtp}, verified=${input.sasVerified}, " +
-                "mismatch=${input.cacheMismatch})",
+                "mismatch=${input.cacheMismatch}, contactAllowed=${input.contactAllowed}, " +
+                "contactVerified=${input.contactVerified}, sasChanged=${input.sasChanged})",
         )
         s.outcome = CallOutcome.NOT_VERIFIED
         closeCapture(s)
@@ -726,7 +938,7 @@ class LinphoneEngine(
      * while the gate is open, do we accept the video stream; the new stream is then verified again.
      */
     private fun onUpdatedByRemote(s: Session) {
-        if (!REGATE_INSTEAD_OF_HANGUP || !s.gateOpen) return
+        if (!REGATE_INSTEAD_OF_HANGUP || !(s.gateOpen || s.reopenPending)) return
         val c = core ?: return
         val call = s.call
         val remoteWantsVideo = call.getRemoteParams()?.isVideoEnabled() == true
@@ -750,11 +962,14 @@ class LinphoneEngine(
         main.postDelayed(tick, GATE_TICK_MS)
     }
 
-    private fun openCapture(s: Session) {
+    private fun openCapture(s: Session, token: String?) {
         if (s.ended || s.isVerification || !s.childTapped) return
         Log.i(TAG, "ZRTP gate open: capture allowed")
+        if (s.openedToken == null) s.openedToken = token
+        s.reopenPending = false
         mediaGuard.allowCapture()
         val call = s.call
+        routeToSpeaker(call)
         call.setMicrophoneMuted(false)
         call.setSpeakerMuted(false)
         call.setCameraEnabled(true)
@@ -797,6 +1012,39 @@ class LinphoneEngine(
             Log.w(TAG, "Cannot update video windows", t)
         }
     }
+
+    /** Wired headset if one is plugged in, otherwise the loudspeaker; never the earpiece. */
+    private fun outputDevice(c: Core): AudioDevice? {
+        val devices = c.getAudioDevices().filter { it.hasCapability(AudioDevice.Capabilities.CapabilityPlay) }
+        return devices.firstOrNull { it.getType() in WIRED_OUTPUTS }
+            ?: devices.firstOrNull { it.getType() == AudioDevice.Type.Speaker }
+    }
+
+    private fun selectDefaultOutput(c: Core) {
+        try {
+            Log.i(TAG, "Audio devices: ${c.getAudioDevices().map { it.getType() }}")
+            outputDevice(c)?.let { c.setDefaultOutputAudioDevice(it) }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Cannot select the default output device", t)
+        }
+    }
+
+    private fun routeToSpeaker(call: Call) {
+        try {
+            val c = core ?: return
+            outputDevice(c)?.let { if (call.getOutputAudioDevice()?.getId() != it.getId()) call.setOutputAudioDevice(it) }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Cannot route call audio to the speaker", t)
+        }
+    }
+
+    /** Normalized remote address of [call], or null. */
+    private fun remoteAddressOf(call: Call): String? =
+        try {
+            SipAddresses.normalize(call.getRemoteAddress().asStringUriOnly())
+        } catch (t: Throwable) {
+            null
+        }
 
     private fun selectFrontCamera(c: Core) {
         try {
@@ -884,12 +1132,16 @@ class LinphoneEngine(
     private fun outcomeFor(s: Session, state: Call.State?): CallOutcome {
         s.outcome?.let { return it }
         if (s.connectedAtElapsed > 0L) return CallOutcome.COMPLETED
-        // L'appelant a raccroche avant l'appui de l'enfant.
-        if (s.direction == CallDirection.CONTACT_TO_CHILD) return CallOutcome.CANCELLED
         val reason = try {
             s.call.getReason()
         } catch (t: Throwable) {
             null
+        }
+        if (s.direction == CallDirection.CONTACT_TO_CHILD) {
+            // Minuteur de sonnerie de Linphone (filet de securite, 480) : sans reponse.
+            if (reason == Reason.NotAnswered || reason == Reason.TemporarilyUnavailable) return CallOutcome.NO_ANSWER
+            // L'appelant a raccroche avant l'appui de l'enfant.
+            return CallOutcome.CANCELLED
         }
         return when (reason) {
             Reason.Declined -> CallOutcome.DECLINED
@@ -1008,6 +1260,8 @@ class LinphoneEngine(
         const val ENDED_DISPLAY_MS = 3_000L
         const val FORCE_FINISH_MS = 5_000L
         const val INVALID_ADDRESS = "(adresse invalide)"
+        const val TRUST_PREFS = "zrtp_trust"
+        const val KEY_RETIRED = "retired_addresses"
 
         /**
          * false (default, docs/securite.md 3.4 as specified): when an open ZRTP gate drops, capture is
@@ -1019,6 +1273,7 @@ class LinphoneEngine(
         const val REGATE_INSTEAD_OF_HANGUP = false
 
         val END_STATES = setOf(Call.State.End, Call.State.Error, Call.State.Released)
+        val WIRED_OUTPUTS = setOf(AudioDevice.Type.Headset, AudioDevice.Type.Headphones)
         val SIP_USER = Regex("^[A-Za-z0-9._+\\-]+$")
         val SIP_DOMAIN = Regex("^[A-Za-z0-9.\\-]+$")
         val IPV4 = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")

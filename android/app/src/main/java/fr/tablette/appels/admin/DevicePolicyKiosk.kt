@@ -6,6 +6,7 @@ import android.app.ActivityManager
 import android.app.KeyguardManager
 import android.app.admin.DevicePolicyManager
 import android.app.admin.SystemUpdatePolicy
+import android.app.role.RoleManager
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
@@ -14,12 +15,15 @@ import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.UserManager
 import android.provider.Settings
 import android.telecom.TelecomManager
 import android.util.Log
 import android.view.inputmethod.InputMethodManager
 import fr.tablette.appels.BuildConfig
+import fr.tablette.appels.core.AppGraph
 import fr.tablette.appels.core.KioskController
 import fr.tablette.appels.kiosk.MainActivity
 
@@ -132,10 +136,11 @@ class DevicePolicyKiosk(context: Context) : KioskController {
         step("données USB") { applyUsbDataPolicy(dpm) }
         // Sans QUERY_ALL_PACKAGES, les autres applis sont invisibles : rien ne serait masque ni refuse.
         if (!canSeeAllPackages()) errors += "visibilité des paquets : QUERY_ALL_PACKAGES absent du manifeste"
-        step("applications masquées") { hideOtherApps(dpm, errors) }
+        // Camera et micro refuses AVANT de masquer : un paquet masque n'apparait plus dans les requetes.
         if (DENY_SENSORS_TO_OTHER_APPS) {
             step("caméra et micro des autres applis") { denySensorsToOtherApps(dpm, errors) }
         }
+        step("applications masquées") { hideOtherApps(dpm, errors) }
 
         // Mises a jour du systeme automatiques la nuit (docs/securite.md 3.14).
         step("mises à jour système") {
@@ -211,18 +216,41 @@ class DevicePolicyKiosk(context: Context) : KioskController {
         }
     }
 
-    /** Refuse CAMERA et RECORD_AUDIO a tous les autres paquets (docs/securite.md 3.12). */
+    /**
+     * Refuse CAMERA et RECORD_AUDIO a tous les autres paquets (docs/securite.md 3.12).
+     * Un paquet deja masque (appareil provisionne avant ce correctif) est demasque le temps du refus,
+     * puis remasque aussitot : le gestionnaire de permissions ne voit pas les paquets masques.
+     */
     private fun denySensorsToOtherApps(dpm: DevicePolicyManager, errors: MutableList<String>) {
         val failed = mutableListOf<String>()
-        for (pkg in packagesHoldingSensors()) {
-            for (permission in SENSOR_PERMISSIONS) {
-                if (pm.checkPermission(permission, pkg) != PackageManager.PERMISSION_GRANTED) continue
-                val ok = try {
-                    dpm.setPermissionGrantState(admin, pkg, permission, DevicePolicyManager.PERMISSION_GRANT_STATE_DENIED)
-                } catch (e: SecurityException) {
-                    false
+        for (info in packagesHoldingSensorsInfo()) {
+            val pkg = info.packageName
+            var wasHidden = false
+            try {
+                wasHidden = dpm.isApplicationHidden(admin, pkg)
+                if (wasHidden) dpm.setApplicationHidden(admin, pkg, false)
+                val requested = info.requestedPermissions.orEmpty().toSet()
+                for (permission in SENSOR_PERMISSIONS) {
+                    if (permission !in requested) continue
+                    val state = dpm.getPermissionGrantState(admin, pkg, permission)
+                    if (state == DevicePolicyManager.PERMISSION_GRANT_STATE_DENIED) continue
+                    val ok = try {
+                        dpm.setPermissionGrantState(admin, pkg, permission, DevicePolicyManager.PERMISSION_GRANT_STATE_DENIED)
+                    } catch (e: SecurityException) {
+                        false
+                    }
+                    if (!ok) failed += "$pkg (${permission.substringAfterLast('.')})"
                 }
-                if (!ok) failed += "$pkg (${permission.substringAfterLast('.')})"
+            } catch (e: Exception) { // paquet desinstalle entre-temps, refus du systeme...
+                failed += "$pkg (${e.javaClass.simpleName})"
+            } finally {
+                if (wasHidden) {
+                    try {
+                        dpm.setApplicationHidden(admin, pkg, true)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Impossible de remasquer $pkg", e)
+                    }
+                }
             }
         }
         if (failed.isNotEmpty()) {
@@ -235,13 +263,25 @@ class DevicePolicyKiosk(context: Context) : KioskController {
      * systeme essentiels ni aux applis persistantes (un plantage en boucle declencherait le
      * mode de secours d'Android).
      */
-    private fun packagesHoldingSensors(): List<String> =
-        pm.getPackagesHoldingPermissions(SENSOR_PERMISSIONS, PackageManager.PackageInfoFlags.of(0L))
-            .filter { info ->
-                val persistent = ((info.applicationInfo?.flags ?: 0) and ApplicationInfo.FLAG_PERSISTENT) != 0
-                info.packageName != ownPackage && info.packageName !in SENSOR_EXEMPT && !persistent
-            }
-            .map { it.packageName }
+    private fun packagesHoldingSensors(): List<String> = packagesHoldingSensorsInfo().map { it.packageName }
+
+    /**
+     * MATCH_UNINSTALLED_PACKAGES : inclut les paquets masques (sinon un paquet masque garderait
+     * camera et micro sans que personne le voie). FLAG_INSTALLED ecarte les paquets vraiment
+     * desinstalles pour cet utilisateur.
+     */
+    private fun packagesHoldingSensorsInfo(): List<android.content.pm.PackageInfo> =
+        pm.getPackagesHoldingPermissions(
+            SENSOR_PERMISSIONS,
+            PackageManager.PackageInfoFlags.of(
+                (PackageManager.MATCH_UNINSTALLED_PACKAGES or PackageManager.GET_PERMISSIONS).toLong(),
+            ),
+        ).filter { info ->
+            val flags = info.applicationInfo?.flags ?: 0
+            val persistent = (flags and ApplicationInfo.FLAG_PERSISTENT) != 0
+            val installed = (flags and ApplicationInfo.FLAG_INSTALLED) != 0
+            installed && info.packageName != ownPackage && info.packageName !in SENSOR_EXEMPT && !persistent
+        }
 
     private fun canSeeAllPackages(): Boolean =
         app.checkSelfPermission(QUERY_ALL_PACKAGES) == PackageManager.PERMISSION_GRANTED
@@ -304,10 +344,14 @@ class DevicePolicyKiosk(context: Context) : KioskController {
      * Variante qui ouvre directement un ecran des Reglages, par exemple
      * Settings.ACTION_WIFI_SETTINGS, Settings.ACTION_PRIVACY_SETTINGS ou
      * BatteryOptimization.requestIntent(context).
+     *
+     * - Retour automatique au kiosque apres [MAINTENANCE_TIMEOUT_MS] (tablette oubliee dans les Reglages).
+     * - Les donnees USB (ADB) ne sont rallumees que si [allowUsbDebugging] : choix explicite du parent.
      */
-    fun enterMaintenance(activity: Activity, target: Intent) {
+    fun enterMaintenance(activity: Activity, target: Intent, allowUsbDebugging: Boolean = false) {
         maintenanceActive = true
-        Log.i(TAG, "Debut du mode maintenance")
+        scheduleMaintenanceTimeout()
+        Log.i(TAG, "Debut du mode maintenance (USB : $allowUsbDebugging)")
         try {
             activity.stopLockTask()
         } catch (e: Exception) {
@@ -320,8 +364,8 @@ class DevicePolicyKiosk(context: Context) : KioskController {
             } catch (e: Exception) {
                 Log.w(TAG, "Impossible d'afficher les Reglages", e)
             }
-            // Rallume l'USB pour permettre un depannage par ADB (recoupe a la sortie).
-            if (disableUsbData()) {
+            // Rallume l'USB pour un depannage par ADB, seulement sur demande (recoupe a la sortie).
+            if (allowUsbDebugging && disableUsbData()) {
                 try {
                     if (dpm.canUsbDataSignalingBeDisabled()) dpm.setUsbDataSignalingEnabled(true)
                 } catch (e: Exception) {
@@ -342,12 +386,136 @@ class DevicePolicyKiosk(context: Context) : KioskController {
         }
     }
 
+    /**
+     * Appelee sur le fil principal (onResume, bouton du mode administrateur) : verrouille tout de
+     * suite (le mode verrouille bloque deja toute sortie), puis remasque les Reglages et recoupe
+     * l'USB hors du fil principal (applyPolicies peut prendre plusieurs secondes : risque d'ANR).
+     */
     override fun exitMaintenance(activity: Activity) {
         maintenanceActive = false
+        cancelMaintenanceTimeout()
         Log.i(TAG, "Fin du mode maintenance")
-        applyPolicies() // remasque les Reglages et le reste, recoupe l'USB en version finale
         lockNow(activity)
+        applyPoliciesInBackground()
     }
+
+    private fun applyPoliciesInBackground() {
+        Thread({
+            try {
+                applyPolicies()
+            } catch (e: Exception) {
+                Log.w(TAG, "applyPolicies a echoue", e)
+            }
+        }, "policies").start()
+    }
+
+    private fun scheduleMaintenanceTimeout() {
+        cancelMaintenanceTimeout()
+        val r = Runnable {
+            if (!maintenanceActive) return@Runnable
+            Log.w(TAG, "Maintenance oubliee : retour automatique au kiosque")
+            maintenanceActive = false
+            try {
+                AppGraph.adminLog.append("système", "maintenance_timeout", "retour automatique au kiosque après 10 minutes")
+            } catch (e: Exception) {
+                Log.w(TAG, "Journal d'administration indisponible", e)
+            }
+            // Remasque les Reglages (ce qui les ferme) et recoupe l'USB, meme si l'activite ne revient pas.
+            applyPoliciesInBackground()
+            try {
+                app.startActivity(
+                    Intent(app, MainActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Impossible de ramener le kiosque au premier plan", e)
+            }
+        }
+        maintenanceTimeout = r
+        mainHandler.postDelayed(r, MAINTENANCE_TIMEOUT_MS)
+    }
+
+    private fun cancelMaintenanceTimeout() {
+        maintenanceTimeout?.let { mainHandler.removeCallbacks(it) }
+        maintenanceTimeout = null
+    }
+
+    // -----------------------------------------------------------------------
+    // Extinction (docs/securite.md 3.1)
+    // -----------------------------------------------------------------------
+
+    /**
+     * Le mode verrouille masque le menu marche/arret (LOCK_TASK_FEATURE_NONE) : sans lui, la tablette
+     * ne peut pas etre eteinte. Ce menu n'est rendu au parent que pendant [POWER_MENU_MS], depuis le
+     * mode administrateur (code parent), puis les fonctions du mode verrouille sont remises.
+     * Renvoie false sans role de gestionnaire.
+     */
+    fun allowPowerMenuTemporarily(): Boolean {
+        val dpm = dpm
+        if (dpm == null || !isDeviceOwner()) {
+            Log.w(TAG, "Pas gestionnaire de l'appareil : menu marche/arret deja disponible")
+            return false
+        }
+        return try {
+            dpm.setLockTaskFeatures(admin, LOCK_TASK_FEATURES or DevicePolicyManager.LOCK_TASK_FEATURE_GLOBAL_ACTIONS)
+            powerMenuRestore?.let { mainHandler.removeCallbacks(it) }
+            val r = Runnable { restoreLockTaskFeatures() }
+            powerMenuRestore = r
+            mainHandler.postDelayed(r, POWER_MENU_MS)
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Impossible d'afficher le menu marche/arret", e)
+            false
+        }
+    }
+
+    private fun restoreLockTaskFeatures() {
+        powerMenuRestore = null
+        try {
+            if (isDeviceOwner()) dpm?.setLockTaskFeatures(admin, LOCK_TASK_FEATURES)
+        } catch (e: Exception) {
+            Log.w(TAG, "Impossible de remettre les fonctions du mode verrouille", e)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Appels telephoniques entrants (docs/architecture.md 4.2)
+    // -----------------------------------------------------------------------
+
+    /** Vrai si l'appareil peut recevoir des appels telephoniques classiques. */
+    fun hasVoiceTelephony(): Boolean =
+        try {
+            pm.hasSystemFeature(PackageManager.FEATURE_TELEPHONY_CALLING)
+        } catch (e: Exception) {
+            true
+        }
+
+    /** Vrai si notre RejectAllCallsService filtre les appels entrants (role CALL_SCREENING). */
+    fun isCallScreeningRoleHeld(): Boolean =
+        try {
+            app.getSystemService(RoleManager::class.java)?.isRoleHeld(RoleManager.ROLE_CALL_SCREENING) == true
+        } catch (e: Exception) {
+            false
+        }
+
+    /**
+     * Demande du role CALL_SCREENING (boite de dialogue du systeme, a lancer avec
+     * startActivityForResult), ou null s'il est deja tenu ou indisponible. Au provisionnement :
+     * adb shell cmd role add-role-holder android.app.role.CALL_SCREENING fr.tablette.appels
+     */
+    fun callScreeningRoleRequest(): Intent? =
+        try {
+            val roles = app.getSystemService(RoleManager::class.java)
+            if (roles == null || !roles.isRoleAvailable(RoleManager.ROLE_CALL_SCREENING) ||
+                roles.isRoleHeld(RoleManager.ROLE_CALL_SCREENING)
+            ) {
+                null
+            } else {
+                roles.createRequestRoleIntent(RoleManager.ROLE_CALL_SCREENING)
+            }
+        } catch (e: Exception) {
+            null
+        }
 
     private fun lockNow(activity: Activity) {
         val permitted = try {
@@ -411,6 +579,7 @@ class DevicePolicyKiosk(context: Context) : KioskController {
                 restricted(UserManager.DISALLOW_FACTORY_RESET, UserManager.DISALLOW_SAFE_BOOT),
             "Appels et SMS classiques bloqués" to
                 restricted(UserManager.DISALLOW_OUTGOING_CALLS, UserManager.DISALLOW_SMS),
+            "Appels téléphoniques entrants refusés" to safely { !hasVoiceTelephony() || isCallScreeningRoleHeld() },
             "Réseau 2G interdit" to restricted(UserManager.DISALLOW_CELLULAR_2G),
             "Bluetooth coupé" to restricted(UserManager.DISALLOW_BLUETOOTH, UserManager.DISALLOW_BLUETOOTH_SHARING),
             "Transfert de fichiers USB bloqué" to
@@ -466,6 +635,16 @@ class DevicePolicyKiosk(context: Context) : KioskController {
 
         /** Les versions de debogage gardent l'USB (ADB = chemin de secours). Mettre true pour tester. */
         private const val DISABLE_USB_DATA_IN_DEBUG = false
+
+        /** Retour automatique au kiosque si un parent oublie la tablette en maintenance. */
+        private const val MAINTENANCE_TIMEOUT_MS = 10 * 60_000L
+
+        /** Duree pendant laquelle le menu marche/arret est rendu au parent pour eteindre la tablette. */
+        private const val POWER_MENU_MS = 2 * 60_000L
+
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private var maintenanceTimeout: Runnable? = null
+        private var powerMenuRestore: Runnable? = null
 
         /** Fenetre d'installation des mises a jour systeme : 02:00 a 05:00 (minutes depuis minuit). */
         private const val UPDATE_WINDOW_START = 2 * 60

@@ -38,6 +38,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -62,6 +63,8 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import fr.tablette.appels.BuildConfig
@@ -80,7 +83,9 @@ import fr.tablette.appels.core.DailyWindow
 import fr.tablette.appels.core.RegistrationState
 import fr.tablette.appels.core.SipAccountConfig
 import fr.tablette.appels.core.SipAddresses
+import fr.tablette.appels.core.Settings
 import fr.tablette.appels.core.TextMode
+import fr.tablette.appels.storage.Pbkdf2PinManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -97,12 +102,15 @@ import android.provider.Settings as AndroidSettings
  * Every change is written to the append-only admin log with the parent's slot as actor.
  * Secrets (PIN, SIP password) are never logged.
  *
- * TODO (securite 3.10): changes that widen access (new contact, new verification, new hours)
- * should require the host parent's agreement (both codes, or a delay with a banner).
+ * Governance (securite 3.10, see Governance.kt): once both parents have a code, any change that
+ * widens access (new contact or device, right switched on, new ZRTP verification, wider hours or
+ * limits) also needs the OTHER parent's code. Removing or restricting needs one code only.
+ * TODO: the "host code plus a 24-72 h delay with a banner" alternative is not built.
  */
 
 private const val TAG = "Tablette/Admin"
 private const val DEFAULT_SIP_DOMAIN = "sip.linphone.org"
+private const val REQUEST_CALL_SCREENING = 4201
 
 private enum class AdminSection(val title: String, val hint: String) {
     SIP("Compte SIP", "Compte sip.linphone.org de la tablette"),
@@ -111,17 +119,34 @@ private enum class AdminSection(val title: String, val hint: String) {
     HOURS("Horaires et limites", "Heures d'appel, durée, tentatives"),
     PAUSE("Pause", "Couper les appels un moment"),
     TEXT_MODE("Affichage des mots", "Majuscules, minuscules ou aucun"),
-    SECOND_PIN("Second code parent", "Code du parent B"),
+    PINS("Codes parents", "Changer mon code, code du parent B"),
     STATUS("État de la tablette", "Verrous, connexion, batterie"),
     LOGS("Journaux", "Appels et administration"),
     MAINTENANCE("Maintenance", "Wi-Fi, Réglages, confidentialité"),
+    POWER("Éteindre la tablette", "Menu marche/arrêt pendant 2 minutes"),
 }
+
+/** A widening change waiting for the other parent's code. */
+private class PendingApproval(val reason: String, val action: () -> Unit)
+
+/** Asks for the other parent's code when needed, then runs the action. */
+private typealias RequireApproval = (reason: String, action: () -> Unit) -> Unit
+
+/** Both parents have a code: widening changes need the other one too. Fails closed (see hasPin). */
+private fun otherParentMustApprove(slot: AdminSlot): Boolean =
+    (AppGraph.pins as? Pbkdf2PinManager)?.hasPin(Governance.otherSlot(slot)) ?: false
+
+private fun linphoneEngine(): LinphoneEngine? = AppGraph.callEngine as? LinphoneEngine
 
 @Composable
 fun AdminRoot(slot: AdminSlot, activity: Activity, onExit: () -> Unit) {
     val actor = slot.name
     var section by remember { mutableStateOf<AdminSection?>(null) }
+    var pending by remember { mutableStateOf<PendingApproval?>(null) }
     val currentOnExit by rememberUpdatedState(onExit)
+    val requireApproval: RequireApproval = { reason, action ->
+        if (otherParentMustApprove(slot)) pending = PendingApproval(reason, action) else action()
+    }
 
     val quit = {
         if (AppGraph.callEngine.state.value.isActiveCall()) {
@@ -174,15 +199,88 @@ fun AdminRoot(slot: AdminSlot, activity: Activity, onExit: () -> Unit) {
             when (section) {
                 null -> AdminMenu(onOpen = { section = it })
                 AdminSection.SIP -> SipAccountSection(actor)
-                AdminSection.CONTACTS -> ContactsSection(actor)
-                AdminSection.VERIFY -> VerifySection(actor)
-                AdminSection.HOURS -> HoursSection(actor)
+                AdminSection.CONTACTS -> ContactsSection(actor, requireApproval)
+                AdminSection.VERIFY -> VerifySection(actor, requireApproval)
+                AdminSection.HOURS -> HoursSection(actor, requireApproval)
                 AdminSection.PAUSE -> PauseSection(actor)
                 AdminSection.TEXT_MODE -> TextModeSection(actor)
-                AdminSection.SECOND_PIN -> SecondPinSection(actor, onDone = { section = null })
+                AdminSection.PINS -> PinsSection(slot, onDone = { section = null })
                 AdminSection.STATUS -> StatusSection(activity, actor)
                 AdminSection.LOGS -> LogsSection()
                 AdminSection.MAINTENANCE -> MaintenanceSection(activity, actor)
+                AdminSection.POWER -> PowerSection(actor)
+            }
+        }
+    }
+
+    pending?.let { p ->
+        OtherParentApproval(slot, p, onClose = { pending = null })
+    }
+}
+
+/**
+ * Full-screen code pad for the OTHER parent's code (securite 3.10). Shown in a dialog so that the
+ * section underneath keeps what was typed. The action runs only if the code is the other parent's.
+ */
+@Composable
+private fun OtherParentApproval(actorSlot: AdminSlot, pending: PendingApproval, onClose: () -> Unit) {
+    val other = Governance.otherSlot(actorSlot)
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val lockoutMs by produceState(initialValue = 0L) {
+        while (true) {
+            value = runCatching { AppGraph.pins.lockoutRemainingMs() }.getOrDefault(0L)
+            delay(500)
+        }
+    }
+    val locked = lockoutMs > 0
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false),
+    ) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxSize().padding(24.dp)) {
+                Text(
+                    "Accord du ${slotLabel(other).lowercase(Locale.FRANCE)} nécessaire : ${pending.reason}",
+                    style = MaterialTheme.typography.titleLarge,
+                )
+                Text("Cette modification élargit l'accès à l'enfant : l'autre parent tape son propre code.")
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    PinPad(
+                        title = "Code du ${slotLabel(other).lowercase(Locale.FRANCE)}",
+                        message = when {
+                            locked -> "Trop d'essais. Réessayez dans ${formatDuration(lockoutMs)}"
+                            error != null -> error
+                            else -> "6 à 12 chiffres"
+                        },
+                        isError = locked || error != null,
+                        enabled = !busy && !locked,
+                        cancelLabel = "Annuler",
+                        onCancel = onClose,
+                        onSubmit = { pin ->
+                            busy = true
+                            scope.launch {
+                                val who = withContext(Dispatchers.Default) {
+                                    runCatching { AppGraph.pins.verify(pin) }.getOrNull()
+                                }
+                                busy = false
+                                when (who) {
+                                    other -> {
+                                        adminLog(other.name, "accord_autre_parent", "pour ${actorSlot.name} : ${pending.reason}")
+                                        onClose()
+                                        pending.action()
+                                    }
+                                    actorSlot -> error = "C'est votre propre code : l'autre parent doit taper le sien."
+                                    else -> {
+                                        error = "Code incorrect"
+                                        adminLog("inconnu", "pin_failed", "accord de l'autre parent")
+                                    }
+                                }
+                            }
+                        },
+                    )
+                }
             }
         }
     }
@@ -275,7 +373,7 @@ private fun restartEngine() {
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun ContactsSection(actor: String) {
+private fun ContactsSection(actor: String, requireApproval: RequireApproval) {
     val contacts by AppGraph.contacts.contacts.collectAsStateWithLifecycle()
     var editing by remember { mutableStateOf<Contact?>(null) }
     var toRemove by remember { mutableStateOf<Contact?>(null) }
@@ -286,6 +384,7 @@ private fun ContactsSection(actor: String) {
             initial = current,
             isNew = contacts.none { it.id == current.id },
             actor = actor,
+            requireApproval = requireApproval,
             onDone = { editing = null },
         )
     } else {
@@ -327,11 +426,19 @@ private fun ContactsSection(actor: String) {
         AlertDialog(
             onDismissRequest = { toRemove = null },
             title = { Text("Retirer ${c.displayName} ?") },
-            text = { Text("Ce contact ne pourra plus appeler la tablette ni être appelé.") },
+            text = {
+                Text(
+                    "Ce contact ne pourra plus appeler la tablette ni être appelé. Si son téléphone a été " +
+                        "perdu ou volé, utilisez aussi « Oublier tous les appareils vérifiés » (Vérifier un contact).",
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
-                    runCatching { AppGraph.contacts.remove(c.id) }
+                    val removed = runCatching { AppGraph.contacts.remove(c.id) }
                         .onFailure { Log.e(TAG, "Cannot remove contact", it) }
+                        .isSuccess
+                    // L'adresse quitte la liste blanche : si elle revient, tous les appareils seront oublies.
+                    if (removed) runCatching { linphoneEngine()?.retireAddress(c.sipAddress) }
                     adminLog(actor, "contact_removed", contactDetails(c))
                     toRemove = null
                 }) { Text("Retirer") }
@@ -362,7 +469,13 @@ private fun ContactRow(c: Contact, onEdit: () -> Unit, onRemove: () -> Unit) {
 }
 
 @Composable
-private fun ContactEditor(initial: Contact, isNew: Boolean, actor: String, onDone: () -> Unit) {
+private fun ContactEditor(
+    initial: Contact,
+    isNew: Boolean,
+    actor: String,
+    requireApproval: RequireApproval,
+    onDone: () -> Unit,
+) {
     var displayName by remember(initial.id) { mutableStateOf(initial.displayName) }
     var label by remember(initial.id) { mutableStateOf(initial.label) }
     var sip by remember(initial.id) { mutableStateOf(initial.sipAddress) }
@@ -370,6 +483,50 @@ private fun ContactEditor(initial: Contact, isNew: Boolean, actor: String, onDon
     var canCallChild by remember(initial.id) { mutableStateOf(initial.canCallChild) }
     var position by remember(initial.id) { mutableIntStateOf(initial.position) }
     var problem by remember(initial.id) { mutableStateOf<String?>(null) }
+    var askForget by remember(initial.id) { mutableStateOf<Contact?>(null) }
+
+    /** Saves [updated]; [forget] first forgets every verified device (address already used before). */
+    val save: (Contact, Boolean) -> Unit = { updated, forget ->
+        val engine = linphoneEngine()
+        var forgotten = true
+        if (forget && engine != null) {
+            forgotten = runCatching { engine.forgetVerifiedDevices() }.getOrDefault(false)
+            adminLog(actor, "appareils_verifies_oublies", "adresse déjà utilisée : ${updated.sipAddress} (cache effacé : $forgotten)")
+        }
+        val ok = runCatching { AppGraph.contacts.upsert(updated) }
+            .onFailure { Log.e(TAG, "Cannot save contact", it) }
+            .isSuccess
+        if (ok) {
+            if (!isNew && updated.sipAddress != initial.sipAddress) {
+                runCatching { engine?.retireAddress(initial.sipAddress) }
+            }
+            adminLog(actor, if (isNew) "contact_added" else "contact_updated", contactDetails(updated))
+            if (forgotten) onDone() else problem = "Enregistré, mais le cache ZRTP n'a pas pu être effacé : voir le journal."
+        } else {
+            problem = "Échec de l'enregistrement."
+        }
+    }
+
+    askForget?.let { pendingContact ->
+        AlertDialog(
+            onDismissRequest = { askForget = null },
+            title = { Text("Adresse déjà utilisée") },
+            text = {
+                Text(
+                    "Cette adresse a déjà été utilisée sur cette tablette : un ancien téléphone pourrait encore " +
+                        "être reconnu. Tous les appareils vérifiés vont être oubliés : chaque contact devra être " +
+                        "revérifié en personne avant de pouvoir appeler.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    askForget = null
+                    save(pendingContact, true)
+                }) { Text("Oublier et enregistrer") }
+            },
+            dismissButton = { TextButton(onClick = { askForget = null }) { Text("Annuler") } },
+        )
+    }
 
     SectionColumn {
         Text(
@@ -408,6 +565,7 @@ private fun ContactEditor(initial: Contact, isNew: Boolean, actor: String, onDon
                     else -> null
                 }
                 if (problem == null && normalized != null) {
+                    val addressChanged = isNew || normalized != initial.sipAddress
                     val updated = initial.copy(
                         displayName = name,
                         label = label.trim().ifEmpty { name.uppercase(Locale.FRANCE) },
@@ -416,16 +574,18 @@ private fun ContactEditor(initial: Contact, isNew: Boolean, actor: String, onDon
                         canCallChild = canCallChild,
                         position = position,
                         // Nouvelle adresse = nouvel appareil a verifier en personne.
-                        zrtpVerifiedOnce = if (normalized == initial.sipAddress) initial.zrtpVerifiedOnce else false,
+                        zrtpVerifiedOnce = if (addressChanged) false else initial.zrtpVerifiedOnce,
                     )
-                    val ok = runCatching { AppGraph.contacts.upsert(updated) }
-                        .onFailure { Log.e(TAG, "Cannot save contact", it) }
-                        .isSuccess
-                    if (ok) {
-                        adminLog(actor, if (isNew) "contact_added" else "contact_updated", contactDetails(updated))
-                        onDone()
+                    // Adresse deja connue du cache ZRTP (ou retiree avant) : un ancien appareil pourrait
+                    // encore etre reconnu, il faut tout oublier avant de lui refaire confiance.
+                    val mustForget = addressChanged &&
+                        runCatching { linphoneEngine()?.mustForgetBeforeTrusting(normalized) }.getOrDefault(true) == true
+                    val proceed: () -> Unit = { if (mustForget) askForget = updated else save(updated, false) }
+                    val widening = Governance.isWideningContactChange(if (isNew) null else initial, updated)
+                    if (widening) {
+                        requireApproval(if (isNew) "nouveau contact ${updated.displayName}" else "modification de ${updated.displayName}", proceed)
                     } else {
-                        problem = "Échec de l'enregistrement."
+                        proceed()
                     }
                 }
             }) { Text("Enregistrer") }
@@ -455,14 +615,24 @@ private fun rightsLabel(c: Contact): String =
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun VerifySection(actor: String) {
+private fun VerifySection(actor: String, requireApproval: RequireApproval) {
     val contacts by AppGraph.contacts.contacts.collectAsStateWithLifecycle()
     val state by AppGraph.callEngine.state.collectAsStateWithLifecycle()
     var target by remember { mutableStateOf<Contact?>(null) }
     var result by remember { mutableStateOf<String?>(null) }
+    var askForgetAll by remember { mutableStateOf(false) }
+    // Repli manuel vers le code complet, si le choix en deux moities pose probleme sur l'appareil.
+    var forceFullCode by remember { mutableStateOf(false) }
+    // Code complet (ancien affichage) et code en deux moities (applis Linphone actuelles).
     val token by produceState<String?>(initialValue = null) {
         while (true) {
             value = runCatching { AppGraph.callEngine.currentAuthToken() }.getOrNull()
+            delay(500)
+        }
+    }
+    val split by produceState<LinphoneEngine.SplitSas?>(initialValue = null) {
+        while (true) {
+            value = runCatching { linphoneEngine()?.splitAuthTokens() }.getOrNull()
             delay(500)
         }
     }
@@ -470,25 +640,58 @@ private fun VerifySection(actor: String) {
     val active = s.isActiveCall()
     val callContact = s.contactOrNull() ?: target
 
-    val mark = { verified: Boolean ->
-        val c = callContact
-        // Le moteur met aussi a jour contact.zrtpVerifiedOnce, seulement si ZRTP est bien etabli
-        // sur cet appel de verification : pas de seconde ecriture ici (pas de faux "verifie").
-        runCatching { AppGraph.callEngine.markCurrentCallVerified(verified) }
-            .onFailure { Log.e(TAG, "markCurrentCallVerified failed", it) }
+    /** Reads back what the engine decided (it refuses a mark when ZRTP is not established). */
+    val report = { c: Contact? ->
+        val verified = c?.let { runCatching { AppGraph.contacts.findById(it.id) }.getOrNull()?.zrtpVerifiedOnce } == true
         adminLog(actor, if (verified) "zrtp_verified" else "zrtp_rejected", c?.let { contactDetails(it) }.orEmpty())
         result = if (verified) {
-            "Appareil de ${c?.displayName ?: "ce contact"} marqué comme vérifié. Vous pouvez raccrocher."
+            "Appareil de ${c?.displayName ?: "ce contact"} marqué comme vérifié."
         } else {
-            "Codes différents : l'appareil n'est pas reconnu. L'appel est coupé."
+            "Appareil non reconnu : l'appel est coupé. Recommencez la vérification si besoin."
         }
+    }
+    // Les appels du moteur ci-dessous s'executent tout de suite (fil principal) : le contact est a jour.
+    val mark = { verified: Boolean ->
+        runCatching { AppGraph.callEngine.markCurrentCallVerified(verified) }
+            .onFailure { Log.e(TAG, "markCurrentCallVerified failed", it) }
         if (!verified) runCatching { AppGraph.callEngine.hangUp() }
+        report(callContact)
+    }
+    val pick = { choice: String? ->
+        runCatching { linphoneEngine()?.selectRemoteAuthToken(choice) }
+            .onFailure { Log.e(TAG, "selectRemoteAuthToken failed", it) }
+        report(callContact)
+    }
+
+    if (askForgetAll) {
+        AlertDialog(
+            onDismissRequest = { askForgetAll = false },
+            title = { Text("Oublier tous les appareils vérifiés ?") },
+            text = {
+                Text(
+                    "À faire si le téléphone d'un contact a été perdu ou volé, ou s'il change de téléphone. " +
+                        "Plus aucun contact ne pourra appeler tant qu'il n'aura pas été revérifié en personne.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    askForgetAll = false
+                    val ok = runCatching { linphoneEngine()?.forgetVerifiedDevices() }.getOrNull() == true
+                    adminLog(actor, "appareils_verifies_oublies", "demande du parent (cache effacé : $ok)")
+                    result = if (ok) {
+                        "Tous les appareils ont été oubliés. Revérifiez chaque contact en personne."
+                    } else {
+                        "Échec : le cache ZRTP n'a pas pu être effacé. Les contacts sont marqués non vérifiés."
+                    }
+                }) { Text("Tout oublier") }
+            },
+            dismissButton = { TextButton(onClick = { askForgetAll = false }) { Text("Annuler") } },
+        )
     }
 
     SectionColumn {
         Text(
-            "Les deux personnes doivent être face à face : le contact est à côté de vous avec son " +
-                "téléphone, et chacun lit à voix haute le code affiché sur son propre écran.",
+            "Les deux personnes doivent être face à face : le contact est à côté de vous avec son téléphone.",
             fontSize = 18.sp,
         )
         result?.let { Text(it, fontWeight = FontWeight.SemiBold) }
@@ -508,40 +711,88 @@ private fun VerifySection(actor: String) {
                         Text(if (c.zrtpVerifiedOnce) "Déjà vérifié une fois" else "Jamais vérifié")
                     }
                     Button(onClick = {
-                        target = c
-                        result = null
-                        adminLog(actor, "verification_call", contactDetails(c))
-                        runCatching { AppGraph.callEngine.placeVerificationCall(c) }
-                            .onFailure { Log.e(TAG, "placeVerificationCall failed", it) }
+                        requireApproval("vérification de l'appareil de ${c.displayName}") {
+                            target = c
+                            result = null
+                            adminLog(actor, "verification_call", contactDetails(c))
+                            runCatching { AppGraph.callEngine.placeVerificationCall(c) }
+                                .onFailure { Log.e(TAG, "placeVerificationCall failed", it) }
+                        }
                     }) { Text("Appeler pour vérifier") }
                 }
             }
+            HorizontalDivider()
+            NoteCard(
+                "Téléphone d'un contact perdu, volé ou remplacé ? Un ancien téléphone reste reconnu tant " +
+                    "que les appareils vérifiés ne sont pas oubliés.",
+                warning = true,
+            )
+            OutlinedButton(onClick = { askForgetAll = true }) { Text("Oublier tous les appareils vérifiés") }
         } else {
             Text(
                 "Appel de vérification avec ${callContact?.displayName ?: "?"} : ${callStateLabel(s)}",
                 style = MaterialTheme.typography.titleMedium,
             )
+            val sp = split.takeUnless { forceFullCode }
             val t = token
-            Text(
-                text = t?.uppercase(Locale.ROOT)?.toList()?.joinToString(" ") ?: "Code en attente…",
-                fontSize = if (t != null) 120.sp else 28.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-                modifier = Modifier.padding(vertical = 16.dp),
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                Button(
-                    onClick = { mark(true) },
-                    enabled = t != null,
-                    colors = ButtonDefaults.buttonColors(containerColor = KidColors.Green),
-                ) { Text("Codes identiques", fontSize = 20.sp) }
-                Button(
-                    onClick = { mark(false) },
-                    enabled = t != null,
-                    colors = ButtonDefaults.buttonColors(containerColor = KidColors.Red),
-                ) { Text("Codes différents", fontSize = 20.sp) }
-                OutlinedButton(onClick = { runCatching { AppGraph.callEngine.hangUp() } }) {
-                    Text("Raccrocher", fontSize = 20.sp)
+            if (sp != null) {
+                // Applis Linphone actuelles : chacun dit sa moitie et choisit celle de l'autre.
+                Text("1. Dites ce code au contact :", fontSize = 20.sp)
+                Text(
+                    sp.local.uppercase(Locale.ROOT).toList().joinToString(" "),
+                    fontSize = 110.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                )
+                Text("2. Touchez le code que le contact vous lit sur son téléphone :", fontSize = 20.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    sp.remoteChoices.forEach { choice ->
+                        OutlinedButton(onClick = { pick(choice) }) {
+                            Text(
+                                choice.uppercase(Locale.ROOT),
+                                fontSize = 44.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Button(
+                        onClick = { pick(null) },
+                        colors = ButtonDefaults.buttonColors(containerColor = KidColors.Red),
+                    ) { Text("Aucun de ces codes", fontSize = 20.sp) }
+                    OutlinedButton(onClick = { runCatching { AppGraph.callEngine.hangUp() } }) {
+                        Text("Raccrocher", fontSize = 20.sp)
+                    }
+                }
+                TextButton(onClick = { forceFullCode = true }) {
+                    Text("Le téléphone du contact affiche un code de 4 caractères")
+                }
+            } else {
+                // Repli : code complet, a comparer avec celui affiche sur le telephone du contact.
+                Text("Lisez chacun à voix haute le code affiché sur votre écran :", fontSize = 18.sp)
+                Text(
+                    text = t?.uppercase(Locale.ROOT)?.toList()?.joinToString(" ") ?: "Code en attente…",
+                    fontSize = if (t != null) 120.sp else 28.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.padding(vertical = 16.dp),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Button(
+                        onClick = { mark(true) },
+                        enabled = t != null,
+                        colors = ButtonDefaults.buttonColors(containerColor = KidColors.Green),
+                    ) { Text("Codes identiques", fontSize = 20.sp) }
+                    Button(
+                        onClick = { mark(false) },
+                        enabled = t != null,
+                        colors = ButtonDefaults.buttonColors(containerColor = KidColors.Red),
+                    ) { Text("Codes différents", fontSize = 20.sp) }
+                    OutlinedButton(onClick = { runCatching { AppGraph.callEngine.hangUp() } }) {
+                        Text("Raccrocher", fontSize = 20.sp)
+                    }
                 }
             }
         }
@@ -553,7 +804,7 @@ private fun VerifySection(actor: String) {
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun HoursSection(actor: String) {
+private fun HoursSection(actor: String, requireApproval: RequireApproval) {
     val initial = remember { AppGraph.settings.settings.value }
     val firstWindow = initial.callWindows[1]?.firstOrNull() ?: DailyWindow(8 * 60, 19 * 60 + 30)
     var start by remember { mutableIntStateOf(firstWindow.startMinute) }
@@ -592,23 +843,30 @@ private fun HoursSection(actor: String) {
         )
         Button(onClick = {
             val window = DailyWindow(start, end)
-            val ok = runCatching {
-                AppGraph.settings.update {
-                    it.copy(
-                        callWindows = (1..7).associateWith { listOf(window) },
-                        maxCallMinutes = maxMinutes,
-                        maxAttemptsPer10Min = attempts,
-                    )
-                }
-            }.isSuccess
-            if (ok) {
-                adminLog(
-                    actor,
-                    "hours_updated",
-                    "plage=${formatMinuteOfDay(start)}-${formatMinuteOfDay(end)} duree_max=${maxMinutes}min tentatives=$attempts",
+            val transform = { it: Settings ->
+                it.copy(
+                    callWindows = (1..7).associateWith { listOf(window) },
+                    maxCallMinutes = maxMinutes,
+                    maxAttemptsPer10Min = attempts,
                 )
             }
-            saved = ok
+            val doSave: () -> Unit = {
+                val ok = runCatching { AppGraph.settings.update(transform) }.isSuccess
+                if (ok) {
+                    adminLog(
+                        actor,
+                        "hours_updated",
+                        "plage=${formatMinuteOfDay(start)}-${formatMinuteOfDay(end)} duree_max=${maxMinutes}min tentatives=$attempts",
+                    )
+                }
+                saved = ok
+            }
+            val current = AppGraph.settings.settings.value
+            if (Governance.isWideningSettingsChange(current, transform(current))) {
+                requireApproval("horaires ou limites plus larges", doSave)
+            } else {
+                doSave()
+            }
         }) { Text("Enregistrer") }
         if (saved) Text("Enregistré.", fontWeight = FontWeight.SemiBold)
     }
@@ -701,45 +959,72 @@ private fun textModeLabel(mode: TextMode) = when (mode) {
 }
 
 // ---------------------------------------------------------------------------
-// Second code parent
+// Codes parents
 // ---------------------------------------------------------------------------
 
+/**
+ * Each parent changes only their own code. Parent A may create parent B's code once (B types it),
+ * but never replace an existing one: otherwise one parent could act under the other's name.
+ */
 @Composable
-private fun SecondPinSection(actor: String, onDone: () -> Unit) {
+private fun PinsSection(slot: AdminSlot, onDone: () -> Unit) {
+    val actor = slot.name
     val scope = rememberCoroutineScope()
+    val manager = AppGraph.pins as? Pbkdf2PinManager
+    val other = Governance.otherSlot(slot)
+    var target by remember { mutableStateOf<AdminSlot?>(null) }
     var busy by remember { mutableStateOf(false) }
-    var done by remember { mutableStateOf(false) }
+    var done by remember { mutableStateOf<String?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
+    val otherHasPin = remember(done) { runCatching { manager?.hasPin(other) }.getOrNull() ?: true }
 
-    if (done) {
-        SectionColumn {
-            Text("Le code du parent B est enregistré.", style = MaterialTheme.typography.titleMedium)
+    val t = target
+    when {
+        done != null -> SectionColumn {
+            Text(done.orEmpty(), style = MaterialTheme.typography.titleMedium)
             Button(onClick = onDone) { Text("Retour au menu") }
         }
-    } else {
-        Column(Modifier.fillMaxSize()) {
-            Text("Code personnel du second parent (6 à 12 chiffres). Il remplace l'ancien code du parent B s'il existe.")
+        t == null -> SectionColumn {
+            Text("Connecté : ${slotLabel(slot)}.", style = MaterialTheme.typography.titleMedium)
+            Button(onClick = { target = slot; failure = null }) { Text("Changer mon code") }
+            if (Governance.maySetPin(slot, other, otherHasPin) && slot != other) {
+                Text("Le ${slotLabel(other).lowercase(Locale.FRANCE)} n'a pas encore de code : il le choisit et le tape lui-même.")
+                OutlinedButton(onClick = { target = other; failure = null }) {
+                    Text("Créer le code du ${slotLabel(other).lowercase(Locale.FRANCE)}")
+                }
+            } else {
+                NoteCard(
+                    "Le ${slotLabel(other).lowercase(Locale.FRANCE)} change son code lui-même, en entrant dans le " +
+                        "mode administrateur avec son propre code. Un code oublié se réinitialise par ADB.",
+                )
+            }
+        }
+        else -> Column(Modifier.fillMaxSize()) {
+            Text(if (t == slot) "Votre nouveau code (6 à 12 chiffres)." else "Code personnel du ${slotLabel(t).lowercase(Locale.FRANCE)} (6 à 12 chiffres).")
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 PinCreateFlow(
-                    title = "Code du parent B",
+                    title = "Code du ${slotLabel(t).lowercase(Locale.FRANCE)}",
                     busy = busy,
                     externalError = failure,
                     cancelLabel = "Annuler",
-                    onCancel = onDone,
+                    onCancel = { target = null },
                     onCreated = { pin ->
                         busy = true
                         scope.launch {
                             val ok = withContext(Dispatchers.Default) {
-                                runCatching { AppGraph.pins.setPin(AdminSlot.PARENT_B, pin) }
-                                    .onFailure { Log.e(TAG, "setPin(PARENT_B) failed", it) }
-                                    .isSuccess
+                                runCatching {
+                                    // Reverifie juste avant d'ecrire : jamais remplacer le code existant de l'autre parent.
+                                    val targetHasPin = manager?.hasPin(t) ?: true
+                                    check(Governance.maySetPin(slot, t, targetHasPin)) { "not allowed" }
+                                    AppGraph.pins.setPin(t, pin)
+                                }.onFailure { Log.e(TAG, "setPin($t) failed", it) }.isSuccess
                             }
                             busy = false
                             if (ok) {
-                                adminLog(actor, "pin_parent_b_set")
-                                done = true
+                                adminLog(actor, if (t == slot) "pin_changed" else "pin_${t.name.lowercase(Locale.ROOT)}_created")
+                                done = "Le code du ${slotLabel(t).lowercase(Locale.FRANCE)} est enregistré."
                             } else {
-                                failure = "Impossible d'enregistrer le code. Réessayez."
+                                failure = "Impossible d'enregistrer le code."
                             }
                         }
                     },
@@ -805,6 +1090,19 @@ private fun StatusSection(activity: Activity, actor: String) {
         if (policyErrors.isNotEmpty()) {
             Text("Erreurs de la dernière application des règles", style = MaterialTheme.typography.titleSmall)
             policyErrors.forEach { Text("• $it", color = MaterialTheme.colorScheme.error) }
+        }
+        val kiosk = AppGraph.kiosk as? DevicePolicyKiosk
+        val roleRequest = remember(report) { runCatching { kiosk?.callScreeningRoleRequest() }.getOrNull() }
+        if (kiosk != null && kiosk.hasVoiceTelephony() && roleRequest != null) {
+            OutlinedButton(onClick = {
+                adminLog(actor, "call_screening_requested")
+                try {
+                    @Suppress("DEPRECATION")
+                    activity.startActivityForResult(roleRequest, REQUEST_CALL_SCREENING)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Cannot request the call screening role", e)
+                }
+            }) { Text("Refuser les appels téléphoniques entrants") }
         }
         OutlinedButton(onClick = refresh) { Text("Actualiser") }
     }
@@ -886,7 +1184,7 @@ private fun MaintenanceSection(activity: Activity, actor: String) {
         NoteCard(
             "Attention : le mode maintenance sort la tablette du mode verrouillé et rend les Réglages " +
                 "d'Android accessibles. Ne laissez jamais la tablette sans surveillance dans ce mode. " +
-                "Revenir dans l'application reverrouille la tablette.",
+                "Revenir dans l'application reverrouille la tablette ; retour automatique après 10 minutes.",
             warning = true,
         )
         Button(onClick = {
@@ -894,6 +1192,14 @@ private fun MaintenanceSection(activity: Activity, actor: String) {
             runCatching { AppGraph.kiosk.enterMaintenance(activity) }
                 .onFailure { Log.e(TAG, "enterMaintenance failed", it) }
         }) { Text("Passer en maintenance (Réglages Android)") }
+        val kiosk = AppGraph.kiosk
+        if (kiosk is DevicePolicyKiosk && !BuildConfig.DEBUG) {
+            OutlinedButton(onClick = {
+                adminLog(actor, "maintenance_enter", "avec données USB (ADB)")
+                runCatching { kiosk.enterMaintenance(activity, Intent(AndroidSettings.ACTION_SETTINGS), allowUsbDebugging = true) }
+                    .onFailure { Log.e(TAG, "enterMaintenance(USB) failed", it) }
+            }) { Text("Maintenance avec câble USB (dépannage ADB)") }
+        }
         OutlinedButton(onClick = {
             adminLog(actor, "maintenance_wifi")
             openSettingsScreen(activity, Intent(AndroidSettings.ACTION_WIFI_SETTINGS))
@@ -908,6 +1214,33 @@ private fun MaintenanceSection(activity: Activity, actor: String) {
             runCatching { AppGraph.kiosk.exitMaintenance(activity) }
                 .onFailure { Log.e(TAG, "exitMaintenance failed", it) }
         }) { Text("Revenir au kiosque") }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extinction (securite 3.1)
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun PowerSection(actor: String) {
+    var message by remember { mutableStateOf<String?>(null) }
+    SectionColumn {
+        Text(
+            "En mode verrouillé, le menu marche/arrêt est masqué. Ce bouton le rend disponible pendant " +
+                "2 minutes : maintenez ensuite le bouton marche/arrêt de la tablette et touchez « Éteindre ».",
+            fontSize = 18.sp,
+        )
+        Button(onClick = {
+            val kiosk = AppGraph.kiosk as? DevicePolicyKiosk
+            val ok = runCatching { kiosk?.allowPowerMenuTemporarily() }.getOrNull() == true
+            adminLog(actor, "power_menu_enabled", if (ok) "2 minutes" else "non disponible")
+            message = if (ok) {
+                "Menu marche/arrêt disponible pendant 2 minutes."
+            } else {
+                "Le menu marche/arrêt est déjà disponible (tablette non verrouillée)."
+            }
+        }) { Text("Afficher le menu marche/arrêt") }
+        message?.let { Text(it, fontWeight = FontWeight.SemiBold) }
     }
 }
 

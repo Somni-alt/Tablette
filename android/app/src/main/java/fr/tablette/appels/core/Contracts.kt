@@ -34,7 +34,10 @@ data class Contact(
     val canCallChild: Boolean = true,
     /** L'enfant a le droit d'appeler ce contact. */
     val childCanCall: Boolean = true,
-    /** Indicatif seulement : la verification reelle repose sur le cache ZRTP de Linphone. */
+    /**
+     * Verifie en personne (ecrit seulement par le moteur d'appel). Requis par la porte ZRTP EN PLUS
+     * du cache ZRTP de Linphone : le remettre a false retire la confiance tout de suite.
+     */
     val zrtpVerifiedOnce: Boolean = false,
     val position: Int = 0,
 )

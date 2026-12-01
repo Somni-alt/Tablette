@@ -74,11 +74,11 @@ La 5G n'apporte rien : un appel vidéo à deux tient largement en 4G, et la 5G t
 
 L'application est le gestionnaire de l'appareil. Elle démarre seule, reste au premier plan et bloque tout le reste. La liste complète des réglages, ce qu'il ne faut jamais faire et les réglages Samsung à couper sont dans `securite.md` (sections 3.5, 3.8 et 3.12). Les points clés :
 
-- mode verrouillé sans aucune fonction système (`LOCK_TASK_FEATURE_NONE`, ou `SYSTEM_INFO` si l'indicateur de caméra d'Android s'affiche) ;
+- mode verrouillé sans aucune fonction système (`LOCK_TASK_FEATURE_NONE`, ou `SYSTEM_INFO` si l'indicateur de caméra d'Android s'affiche) ; le menu marche/arrêt n'est rendu que 2 minutes, depuis le mode administrateur, pour éteindre la tablette (`securite.md` 3.1) ;
 - écran d'accueil permanent, démarrage direct sur l'application ;
 - toutes les autres applications masquées, caméra et micro refusés à tous les autres paquets ;
 - caméra coupée au niveau du système (`setCameraDisabled(true)`) et micro coupé (`DISALLOW_UNMUTE_MICROPHONE`) hors appel ;
-- appels et SMS classiques bloqués (`DISALLOW_OUTGOING_CALLS`, `DISALLOW_SMS`, rejet automatique des appels entrants) ;
+- appels et SMS classiques bloqués (`DISALLOW_OUTGOING_CALLS`, `DISALLOW_SMS`, rejet automatique des appels entrants par un `CallScreeningService` qui tient le rôle `CALL_SCREENING`) ;
 - jamais `DISALLOW_ADJUST_VOLUME`, `DISALLOW_INSTALL_APPS`, `DISALLOW_SHARE_LOCATION`, `DISALLOW_CAMERA_TOGGLE` ni `DISALLOW_MICROPHONE_TOGGLE`.
 
 ### 4.3 Moteur d'appel (linphone-sdk)

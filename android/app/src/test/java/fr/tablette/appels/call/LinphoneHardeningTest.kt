@@ -3,6 +3,7 @@ package fr.tablette.appels.call
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.linphone.core.TransportType
 
 /** T0 (configuration effective) : partie testable sans Linphone ni appareil. */
 class LinphoneHardeningTest {
@@ -150,5 +151,80 @@ class LinphoneHardeningTest {
     fun transportConstants_matchLinphone() {
         assertEquals(-2, LinphoneHardening.TLS_PORT_DONTBIND)
         assertEquals(-1, LinphoneHardening.TLS_PORT_RANDOM)
+    }
+
+    // --- Ajouts du correctif (constats 7, 10, 11) ------------------------
+
+    @Test
+    fun incomingTimeoutStatus_mustBe480() {
+        val req = expected("sip", "inc_timeout_status_code")
+        assertTrue(req != null)
+        assertEquals("480", req!!.expected)
+        assertTrue(!req.absentAllowed)
+        val found = violations(compliantConfig().apply { put("sip/inc_timeout_status_code", "486") })
+        assertEquals(1, found.size)
+        assertTrue(found[0].contains("inc_timeout_status_code"))
+    }
+
+    @Test
+    fun incomingTimeout_isFarAboveTheAppRingTimer() {
+        // Settings.ringTimeoutSeconds vaut 45 par defaut : le minuteur de Linphone ne doit jamais passer avant.
+        assertTrue(LinphoneHardening.INC_TIMEOUT_SECONDS >= 300)
+    }
+
+    @Test
+    fun audioFocusPause_mustBeOff() {
+        val req = expected("audio", "android_pause_calls_when_audio_focus_lost")
+        assertTrue(req != null)
+        assertEquals("0", req!!.expected)
+        assertEquals(1, violations(compliantConfig().apply { put("audio/android_pause_calls_when_audio_focus_lost", "1") }).size)
+    }
+
+    @Test
+    fun userAgent_exactSuffixedOrWrong() {
+        assertEquals("Tablette/1", LinphoneHardening.USER_AGENT)
+        assertEquals(UserAgentStatus.EXACT, LinphoneHardening.userAgentStatus("Tablette/1"))
+        assertEquals(UserAgentStatus.SUFFIXED, LinphoneHardening.userAgentStatus("Tablette/1 (belle-sip/5.5.45)"))
+        assertEquals(UserAgentStatus.WRONG, LinphoneHardening.userAgentStatus("Tablette/10"))
+        assertEquals(UserAgentStatus.WRONG, LinphoneHardening.userAgentStatus("LinphoneAndroid/5.5.45 (belle-sip/5.5.45)"))
+        assertEquals(UserAgentStatus.WRONG, LinphoneHardening.userAgentStatus(""))
+        assertEquals(UserAgentStatus.WRONG, LinphoneHardening.userAgentStatus(null))
+    }
+
+    private fun goodAccount() = AccountSnapshot(
+        transport = TransportType.Tls,
+        serverTransport = TransportType.Tls,
+        publishEnabled = false,
+        pushAllowed = false,
+        remotePushAllowed = false,
+        qualityReportingEnabled = false,
+        hasMwiServer = false,
+        hasVoicemail = false,
+        hasLimeServer = false,
+        hasConferenceFactory = false,
+    )
+
+    @Test
+    fun account_compliant_hasNoViolation() {
+        assertEquals(emptyList<String>(), LinphoneHardening.findAccountViolations(goodAccount()))
+    }
+
+    @Test
+    fun account_eachDeviation_isReported() {
+        val bad = listOf(
+            goodAccount().copy(transport = TransportType.Udp),
+            goodAccount().copy(transport = null),
+            goodAccount().copy(serverTransport = TransportType.Tcp),
+            goodAccount().copy(serverTransport = null),
+            goodAccount().copy(publishEnabled = true),
+            goodAccount().copy(pushAllowed = true),
+            goodAccount().copy(remotePushAllowed = true),
+            goodAccount().copy(qualityReportingEnabled = true),
+            goodAccount().copy(hasMwiServer = true),
+            goodAccount().copy(hasVoicemail = true),
+            goodAccount().copy(hasLimeServer = true),
+            goodAccount().copy(hasConferenceFactory = true),
+        )
+        for (a in bad) assertEquals("$a", 1, LinphoneHardening.findAccountViolations(a).size)
     }
 }

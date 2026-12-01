@@ -1,8 +1,10 @@
 package fr.tablette.appels.storage
 
+import android.util.Log
 import fr.tablette.appels.core.AdminSlot
 import fr.tablette.appels.core.PinManager
 import java.io.File
+import java.io.IOException
 import java.security.SecureRandom
 import java.util.Base64
 import javax.crypto.SecretKeyFactory
@@ -28,6 +30,7 @@ data class PinState(
 )
 
 interface PinStore {
+    /** @throws IOException if the stored state exists but cannot be read (never "no PIN" then). */
     fun read(): PinState
     fun write(state: PinState)
 }
@@ -35,20 +38,49 @@ interface PinStore {
 /**
  * Stores the PIN state in "pins.json" (app-private storage).
  * Kept in memory after the first read: the PIN screen polls the lockout often.
+ *
+ * Fails closed: an unreadable pins.json (corrupt, or a future schema change), a "pins.json.bad"
+ * copy left by an earlier failure, or a missing pins.json once a PIN was created (marker file)
+ * makes [read] throw instead of returning "no PIN". Otherwise anyone who knows the hidden gesture
+ * would get the first-run screen and create a new parent code. Recovery: ADB or re-provisioning.
  */
 class FilePinStore(dir: File) : PinStore {
-    private val store = JsonFileStore(File(dir, "pins.json"), PinState.serializer()) { PinState() }
+    private val file = File(dir, FILE_NAME)
+    private val marker = File(dir, MARKER_NAME)
+    private val store = JsonFileStore(
+        file = file,
+        serializer = PinState.serializer(),
+        default = { PinState() },
+        unreadable = { throw IOException("$FILE_NAME is unreadable") },
+    )
 
     @Volatile
     private var cached: PinState? = null
 
     @Synchronized
-    override fun read(): PinState = cached ?: store.load().also { cached = it }
+    override fun read(): PinState {
+        cached?.let { return it }
+        if (!file.exists() && marker.exists()) throw IOException("$FILE_NAME is missing although a PIN was created")
+        return store.load().also { cached = it }
+    }
 
     @Synchronized
     override fun write(state: PinState) {
         store.save(state) // en cas d'echec d'ecriture, le cache garde l'ancien etat
         cached = state
+        if (state.slots.isNotEmpty() && !marker.exists()) {
+            try {
+                marker.createNewFile()
+            } catch (e: IOException) {
+                Log.w(TAG, "Cannot create the PIN marker file (${e.javaClass.simpleName})")
+            }
+        }
+    }
+
+    private companion object {
+        const val TAG = "FilePinStore"
+        const val FILE_NAME = "pins.json"
+        const val MARKER_NAME = "pins.provisioned"
     }
 }
 
@@ -79,7 +111,22 @@ class Pbkdf2PinManager internal constructor(
     private val random = SecureRandom()
     private val lock = Any()
 
-    override fun hasAnyPin(): Boolean = synchronized(lock) { store.read().slots.isNotEmpty() }
+    /** Fails closed: if the stored state cannot be read, a PIN is assumed to exist (no first-run screen). */
+    override fun hasAnyPin(): Boolean = synchronized(lock) {
+        readOrNull()?.slots?.isNotEmpty() ?: true
+    }
+
+    /** True if [slot] has a PIN. Fails closed like [hasAnyPin]. */
+    fun hasPin(slot: AdminSlot): Boolean = synchronized(lock) {
+        readOrNull()?.slots?.containsKey(slot) ?: true
+    }
+
+    private fun readOrNull(): PinState? =
+        try {
+            store.read()
+        } catch (e: Exception) {
+            null
+        }
 
     /**
      * Sets or replaces the PIN of [slot].
@@ -98,7 +145,9 @@ class Pbkdf2PinManager internal constructor(
     }
 
     override fun verify(pin: String, nowMs: Long): AdminSlot? = synchronized(lock) {
-        val state = clampLockout(store.read(), nowMs)
+        // Etat illisible : aucun code n'est accepte (recuperation par ADB ou reprovisionnement).
+        val stored = readOrNull() ?: return null
+        val state = clampLockout(stored, nowMs)
         if (state.lockedUntilEpochMs > nowMs) return null
         if (state.slots.isEmpty()) return null
 
@@ -129,7 +178,8 @@ class Pbkdf2PinManager internal constructor(
     }
 
     override fun lockoutRemainingMs(nowMs: Long): Long = synchronized(lock) {
-        val state = clampLockout(store.read(), nowMs)
+        val stored = readOrNull() ?: return 0L
+        val state = clampLockout(stored, nowMs)
         (state.lockedUntilEpochMs - nowMs).coerceAtLeast(0L)
     }
 

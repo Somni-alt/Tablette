@@ -94,6 +94,17 @@
             </intent-filter>
         </receiver>
 
+        <!-- Refus de tout appel telephonique entrant (docs/architecture.md 4.2). Actif seulement
+             avec le role CALL_SCREENING, donne au provisionnement (voir README). -->
+        <service
+            android:name=".kiosk.RejectAllCallsService"
+            android:exported="true"
+            android:permission="android.permission.BIND_SCREENING_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.CallScreeningService" />
+            </intent-filter>
+        </service>
+
         <!-- Connexion SIP permanente. systemExempted est permis au gestionnaire de l'appareil
              (lint ne connait que la condition des alarmes exactes) ; sinon repli sur specialUse. -->
         <service

@@ -7,10 +7,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/** Settings (call hours, pause, limits), stored in "settings.json". */
+/**
+ * Settings (call hours, pause, limits), stored in "settings.json".
+ * Missing file (first run): default hours. Unreadable file: NO call hours at all (fail closed)
+ * until a parent saves the hours again in admin mode.
+ */
 class FileSettingsRepository(dir: File) : SettingsRepository {
 
-    private val store = JsonFileStore(File(dir, FILE_NAME), Settings.serializer()) { Settings() }
+    private val store = JsonFileStore(
+        file = File(dir, FILE_NAME),
+        serializer = Settings.serializer(),
+        default = { Settings() },
+        unreadable = { CLOSED_SETTINGS },
+    )
     private val lock = Any()
     private val _settings = MutableStateFlow(store.load())
 
@@ -47,8 +56,11 @@ class FileSettingsRepository(dir: File) : SettingsRepository {
         require(s.zrtpGateTimeoutSeconds >= 1) { "zrtpGateTimeoutSeconds must be >= 1" }
     }
 
-    private companion object {
-        const val FILE_NAME = "settings.json"
-        const val MINUTES_PER_DAY = 24 * 60
+    companion object {
+        private const val FILE_NAME = "settings.json"
+        private const val MINUTES_PER_DAY = 24 * 60
+
+        /** Used when settings.json is unreadable: nothing rings, the child cannot call. */
+        val CLOSED_SETTINGS = Settings(callWindows = emptyMap())
     }
 }

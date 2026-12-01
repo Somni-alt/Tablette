@@ -65,6 +65,10 @@ Ces étapes installent l'application par câble et la déclarent gestionnaire de
    adb install android/app/build/outputs/apk/debug/app-debug.apk
    adb shell dpm set-device-owner fr.tablette.appels/.admin.KidDeviceAdminReceiver
    ```
+   Sur une tablette avec carte SIM, donnez aussi à l'application le rôle de filtrage des appels : elle refuse alors tout appel téléphonique entrant (l'écran « État de la tablette » du mode administrateur le vérifie, et propose aussi de le demander) :
+   ```sh
+   adb shell cmd role add-role-holder android.app.role.CALL_SCREENING fr.tablette.appels
+   ```
 8. Lancez l'application avec la commande suivante, ou appuyez sur le bouton Accueil :
    ```sh
    adb shell am start -n fr.tablette.appels/.kiosk.MainActivity
@@ -93,9 +97,11 @@ adb shell dpm remove-active-admin fr.tablette.appels/.admin.KidDeviceAdminReceiv
 adb uninstall fr.tablette.appels
 ```
 
-Si l'APK installé n'est pas testOnly, la réinitialisation passe par le menu de récupération d'Android (recovery), qui échappe à l'application. Le mode kiosque supprime le menu d'arrêt, et la commande `adb shell reboot -p` éteint donc la tablette. Sur les tablettes Samsung récentes, ce menu s'ouvre quand on maintient Volume haut et le bouton latéral, tablette éteinte et branchée à un ordinateur ; la combinaison exacte reste à vérifier sur la Tab A11. La réinitialisation efface toute la tablette, qu'il faut ensuite réinstaller depuis le début.
+Si l'APK installé n'est pas testOnly, la réinitialisation passe par le menu de récupération d'Android (recovery), qui échappe à l'application. Le mode kiosque supprime le menu d'arrêt (le mode administrateur peut le rendre pendant 2 minutes, écran « Éteindre la tablette »), et la commande `adb shell reboot -p` éteint donc la tablette. Sur les tablettes Samsung récentes, ce menu s'ouvre quand on maintient Volume haut et le bouton latéral, tablette éteinte et branchée à un ordinateur ; la combinaison exacte reste à vérifier sur la Tab A11. La réinitialisation efface toute la tablette, qu'il faut ensuite réinstaller depuis le début.
 
-En version de débogage, l'application ne coupe ni les données USB ni le débogage, pour qu'ADB reste un chemin de secours. Une version de publication coupe les données USB quand la tablette le permet : ADB disparaît alors, et seul le mode maintenance le rallume, le temps d'un dépannage.
+En version de débogage, l'application ne coupe ni les données USB ni le débogage, pour qu'ADB reste un chemin de secours. Une version de publication coupe les données USB quand la tablette le permet : ADB disparaît alors, et seul le bouton « Maintenance avec câble USB » du mode administrateur le rallume, le temps d'un dépannage. Le mode maintenance revient seul au kiosque après 10 minutes.
+
+Si le fichier des codes parents (`pins.json`) devient illisible ou disparaît après le premier code, l'application ne repasse jamais en « premier démarrage » : aucun code n'est accepté. La réparation passe par ADB (version de débogage : `adb shell run-as fr.tablette.appels rm files/pins.json files/pins.json.bad files/pins.provisioned`) ou par un nouveau provisionnement. Un fichier d'horaires (`settings.json`) illisible coupe toutes les heures d'appel jusqu'à ce qu'un parent les enregistre de nouveau.
 
 ## Premier lancement
 

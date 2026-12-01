@@ -56,10 +56,32 @@ class Ringer(context: Context) {
         }
     }
 
-    /** Shows the full-screen incoming-call notification and starts the ringtone loop. */
+    /**
+     * Brings the kiosk to the front (it turns the screen on: android:turnScreenOn), shows the
+     * full-screen incoming-call notification as a backup, then starts the ringtone loop.
+     */
     fun startIncoming(contact: Contact) {
+        bringKioskToFront()
         showIncomingNotification(contact)
         startRingtone()
+    }
+
+    /**
+     * Screen off = MainActivity stopped, and SystemUI may suppress the full-screen intent in lock task
+     * mode. A Device Owner app is exempt from the background activity start limits: relaunching the
+     * activity directly resumes it, which turns the screen on. Nothing is answered here.
+     */
+    private fun bringKioskToFront() {
+        try {
+            app.startActivity(
+                Intent(app, MainActivity::class.java).addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+                ),
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Cannot bring the kiosk to the front", e)
+        }
     }
 
     /** Stops the ringtone and removes the incoming-call notification. Safe to call any time. */

@@ -1,9 +1,11 @@
 package fr.tablette.appels.call
 
+import org.linphone.core.Account
 import org.linphone.core.Core
 import org.linphone.core.Factory
 import org.linphone.core.MediaEncryption
 import org.linphone.core.Reason
+import org.linphone.core.TransportType
 
 /*
  * Reglages Linphone imposes (docs/securite.md 3.3), ecrits en dur et verifies a chaque demarrage.
@@ -24,6 +26,29 @@ data class ConfigRequirement(
     val absentAllowed: Boolean = false,
 )
 
+/** Account settings read back from Linphone after addAccount() (pure snapshot, unit tested). */
+data class AccountSnapshot(
+    val transport: TransportType?,
+    val serverTransport: TransportType?,
+    val publishEnabled: Boolean,
+    val pushAllowed: Boolean,
+    val remotePushAllowed: Boolean,
+    val qualityReportingEnabled: Boolean,
+    val hasMwiServer: Boolean,
+    val hasVoicemail: Boolean,
+    val hasLimeServer: Boolean,
+    val hasConferenceFactory: Boolean,
+)
+
+enum class UserAgentStatus {
+    /** Exactly [LinphoneHardening.USER_AGENT]. */
+    EXACT,
+    /** [LinphoneHardening.USER_AGENT] followed by a suffix added by the SDK, e.g. " (belle-sip/5.x)". */
+    SUFFIXED,
+    /** Anything else: the generic User-Agent is not in place. */
+    WRONG,
+}
+
 object LinphoneHardening {
 
     /** LC_SIP_TRANSPORT_DONTBIND : outgoing connections only, no listening socket. */
@@ -40,6 +65,18 @@ object LinphoneHardening {
     const val ALLOW_RANDOM_TLS_PORT = false
 
     const val STUN_SERVER = "stun.linphone.org"
+
+    /** Generic User-Agent (securite 3.3): reveals neither the app nor the SDK version. */
+    const val USER_AGENT_NAME = "Tablette"
+    const val USER_AGENT_VERSION = "1"
+    const val USER_AGENT = "$USER_AGENT_NAME/$USER_AGENT_VERSION"
+
+    /**
+     * Linphone's own incoming-call timeout ([sip] inc_timeout, 30 s by default, then 486 Busy).
+     * Far above Settings.ringTimeoutSeconds so that LinphoneEngine's ring timer stays in charge;
+     * Linphone's timer is only a fail-safe, and then answers 480 like a tablet that is off.
+     */
+    const val INC_TIMEOUT_SECONDS = 600
 
     /** Pure description of the mandatory linphonerc values (unit tested). */
     val requiredConfig: List<ConfigRequirement> = listOf(
@@ -62,6 +99,12 @@ object LinphoneHardening {
         ConfigRequirement("app", "auto_answer", "0", absentAllowed = true),
         // Aucune URI de provisionnement (reconfiguration a distance).
         ConfigRequirement("misc", "config-uri", "", absentAllowed = true),
+        // Filet de securite si le minuteur de Linphone se declenche : 480, comme une tablette eteinte
+        // (et pas 486 "occupe", la valeur par defaut).
+        ConfigRequirement("sip", "inc_timeout_status_code", "480"),
+        // Si androidx.media est ajoute un jour (AudioHelper du SDK actif) : ne jamais mettre l'appel
+        // en pause sur une perte du focus audio, le moteur ne le reprendrait pas.
+        ConfigRequirement("audio", "android_pause_calls_when_audio_focus_lost", "0"),
     )
 
     /**
@@ -110,6 +153,13 @@ object LinphoneHardening {
         core.setFriendListSubscriptionEnabled(false)
         core.setPushNotificationEnabled(false)
         core.setProvisioningUri(null)
+        core.setFileTransferServer(null)
+        // Reglage du core deprecie (deplace sur le compte, voir configureAccount) mais encore lu par le SDK.
+        @Suppress("DEPRECATION")
+        core.setLimeX3DhServerUrl(null)
+
+        // Le minuteur de sonnerie de LinphoneEngine decide ; celui de Linphone n'est qu'un filet.
+        core.setIncTimeout(INC_TIMEOUT_SECONDS)
 
         // Pas de 180 Ringing automatique : l'appelant inconnu ne doit pas savoir que la tablette
         // est en ligne. LinphoneEngine envoie notifyRinging() seulement pour un appel autorise.
@@ -136,8 +186,8 @@ object LinphoneHardening {
         core.verifyServerCertificates(true)
         core.verifyServerCn(true)
 
-        // User-Agent generique (ne revele pas la version du SDK).
-        core.setUserAgent("Tablette", "1")
+        // User-Agent generique (ne revele pas la version du SDK). Reapplique et verifie apres start().
+        core.setUserAgent(USER_AGENT_NAME, USER_AGENT_VERSION)
 
         // Qualite audio/video. La capture et l'affichage video sont permis au niveau du core,
         // mais chaque appel reste ferme tant que la porte ZRTP n'est pas ouverte.
@@ -159,6 +209,63 @@ object LinphoneHardening {
 
         config.sync()
         return notes
+    }
+
+    /**
+     * Values that core.start() may reset when it re-reads the configuration (for example the default
+     * local ringtone, played by the SDK on IncomingReceived since native ringing is off).
+     * Call right after a successful core.start(), before verify(core, started = true).
+     * Returns non-fatal notes (User-Agent suffix added by the SDK).
+     */
+    fun reapplyAfterStart(core: Core): List<String> {
+        core.setRing(null)
+        core.setUserAgent(USER_AGENT_NAME, USER_AGENT_VERSION)
+        val ua = core.getUserAgent()
+        return if (userAgentStatus(ua) == UserAgentStatus.SUFFIXED) {
+            listOf("User-Agent has an SDK suffix: '$ua' (to accept or not on the device)")
+        } else {
+            emptyList()
+        }
+    }
+
+    /** Pure check of a User-Agent string (unit tested). */
+    fun userAgentStatus(ua: String?): UserAgentStatus = when {
+        ua == null -> UserAgentStatus.WRONG
+        ua == USER_AGENT -> UserAgentStatus.EXACT
+        ua.startsWith("$USER_AGENT ") -> UserAgentStatus.SUFFIXED
+        else -> UserAgentStatus.WRONG
+    }
+
+    /** Pure check of the account settings (unit tested). Empty list = OK. */
+    fun findAccountViolations(a: AccountSnapshot): List<String> = buildList {
+        if (a.transport != TransportType.Tls) add("account transport is ${a.transport}, expected TLS")
+        if (a.serverTransport != TransportType.Tls) add("account server address is not transport=tls (${a.serverTransport})")
+        if (a.publishEnabled) add("account presence PUBLISH is enabled")
+        if (a.pushAllowed || a.remotePushAllowed) add("account push notifications are allowed")
+        if (a.qualityReportingEnabled) add("account quality reporting is enabled")
+        if (a.hasMwiServer) add("account has a message-waiting (MWI) server")
+        if (a.hasVoicemail) add("account has a voicemail address")
+        if (a.hasLimeServer) add("account has a LIME server")
+        if (a.hasConferenceFactory) add("account has a conference factory")
+    }
+
+    /** Reads the account back from Linphone after addAccount(). Empty list = OK. */
+    fun verifyAccount(account: Account): List<String> {
+        val p = account.getParams()
+        val snapshot = AccountSnapshot(
+            transport = p.getTransport(),
+            serverTransport = p.getServerAddress()?.getTransport(),
+            publishEnabled = p.isPublishEnabled(),
+            pushAllowed = p.getPushNotificationAllowed(),
+            remotePushAllowed = p.getRemotePushNotificationAllowed(),
+            qualityReportingEnabled = p.isQualityReportingEnabled(),
+            hasMwiServer = p.getMwiServerAddress() != null,
+            hasVoicemail = p.getVoicemailAddress() != null,
+            hasLimeServer = !p.getLimeServerUrl().isNullOrEmpty(),
+            hasConferenceFactory = p.getConferenceFactoryAddress() != null ||
+                p.getAudioVideoConferenceFactoryAddress() != null,
+        )
+        return findAccountViolations(snapshot)
     }
 
     private fun applyTransports(core: Core, factory: Factory): List<String> {
@@ -183,8 +290,9 @@ object LinphoneHardening {
     /**
      * Checks the effective configuration (linphonerc + API getters).
      * Empty list = OK. Anything else = the engine must not register.
+     * [started]: core.start() has run (the User-Agent is only read then).
      */
-    fun verify(core: Core): List<String> {
+    fun verify(core: Core, started: Boolean): List<String> {
         val config = core.getConfig()
         val violations = findViolations { section, key -> config.getString(section, key, null) }.toMutableList()
 
@@ -196,6 +304,19 @@ object LinphoneHardening {
         if (core.isLimeX3DhEnabled()) violations += "LIME is enabled"
         if (core.isPushNotificationEnabled()) violations += "push notifications are enabled"
         if (!core.getProvisioningUri().isNullOrEmpty()) violations += "a provisioning URI is set"
+        if (core.isConferenceServerEnabled()) violations += "conference server is enabled"
+        if (core.isFriendListSubscriptionEnabled()) violations += "presence (friend list subscription) is enabled"
+        if (!core.getFileTransferServer().isNullOrEmpty()) violations += "a file transfer server is set"
+        @Suppress("DEPRECATION")
+        val limeUrl = core.getLimeX3DhServerUrl()
+        if (!limeUrl.isNullOrEmpty()) violations += "a LIME server URL is set"
+        if (started && userAgentStatus(core.getUserAgent()) == UserAgentStatus.WRONG) {
+            violations += "User-Agent is not the generic '$USER_AGENT'"
+        }
+        if (!core.getRing().isNullOrEmpty()) violations += "Linphone local ringtone is set"
+        if (core.getIncTimeout() < INC_TIMEOUT_SECONDS) {
+            violations += "Linphone incoming-call timeout is ${core.getIncTimeout()} s, expected $INC_TIMEOUT_SECONDS"
+        }
         if (core.isAutoSendRingingEnabled()) violations += "automatic 180 Ringing is enabled"
         if (core.isVideoPreviewEnabled()) violations += "video preview is enabled outside calls"
         if (!core.getDisableRecordOnMute()) violations += "microphone capture keeps running when muted"
@@ -209,6 +330,7 @@ object LinphoneHardening {
         val transports = core.getTransports()
         if (transports.getUdpPort() != 0) violations += "UDP transport is enabled"
         if (transports.getTcpPort() != 0) violations += "TCP transport is enabled"
+        if (transports.getDtlsPort() != 0) violations += "DTLS transport is enabled"
         val tls = transports.getTlsPort()
         val tlsOk = tls == TLS_PORT_DONTBIND || (ALLOW_RANDOM_TLS_PORT && tls == TLS_PORT_RANDOM)
         if (!tlsOk) violations += "TLS transport listens on a port ($tls), expected DONTBIND (-2)"
