@@ -5,8 +5,7 @@ import android.util.Log
 import fr.tablette.appels.admin.CaptureWatchdog
 import fr.tablette.appels.admin.DevicePolicyKiosk
 import fr.tablette.appels.admin.DevicePolicyMediaGuard
-import fr.tablette.appels.call.LinphoneEngine
-import fr.tablette.appels.call.Ringer
+import fr.tablette.appels.call.SignalCallEngine
 import fr.tablette.appels.core.AppGraph
 import fr.tablette.appels.core.CallUiState
 import fr.tablette.appels.rules.DefaultRulesEngine
@@ -15,7 +14,7 @@ import fr.tablette.appels.storage.FileCallLogRepository
 import fr.tablette.appels.storage.FileContactRepository
 import fr.tablette.appels.storage.FilePinStore
 import fr.tablette.appels.storage.FileSettingsRepository
-import fr.tablette.appels.storage.FileSipAccountRepository
+import fr.tablette.appels.storage.LegacyCleanup
 import fr.tablette.appels.storage.Pbkdf2PinManager
 import fr.tablette.appels.ui.PromptPlayerImpl
 import kotlin.system.exitProcess
@@ -27,8 +26,10 @@ import kotlin.system.exitProcess
  * 1. MediaGuard first: its constructor blocks camera and microphone, so the locks come back
  *    after any crash or restart, before anything else runs (docs/securite.md 3.5).
  * 2. Uncaught exception handler: blocks capture again before the process dies.
- * 3. Storage, rules, kiosk, voice.
- * 4. Call engine LAST: AppGraph.isInitialized checks callEngine only.
+ * 3. Removal of the Linphone version's leftovers (SIP credentials), storage, rules, kiosk, voice.
+ *    adminLog is assigned before the kiosk: DevicePolicyKiosk may resume or close an interrupted
+ *    Signal setup in its constructor and writes the admin log.
+ * 4. Signal call engine LAST: AppGraph.isInitialized checks callEngine only.
  * 5. Camera/microphone watchdog.
  *
  * If assembly fails, AppGraph stays "not initialized": MainActivity shows NotReadyScreen
@@ -58,9 +59,12 @@ class TabletteApp : Application() {
     private fun assemble() {
         val dir = filesDir
 
+        // Version Linphone : mot de passe SIP en clair, configuration et cache ZRTP. Ne leve jamais.
+        LegacyCleanup.deleteObsoleteFiles(dir)
+        safely("deleteSharedPreferences") { deleteSharedPreferences(OLD_ZRTP_TRUST_PREFS) }
+
         AppGraph.contacts = FileContactRepository(dir)
         AppGraph.settings = FileSettingsRepository(dir)
-        AppGraph.sipAccount = FileSipAccountRepository(dir)
         AppGraph.callLog = FileCallLogRepository(dir)
         AppGraph.adminLog = FileAdminLog(dir)
         AppGraph.pins = Pbkdf2PinManager(FilePinStore(dir))
@@ -72,15 +76,15 @@ class TabletteApp : Application() {
         AppGraph.prompts = PromptPlayerImpl(this)
 
         // En dernier : AppGraph.isInitialized ne regarde que callEngine.
-        AppGraph.callEngine = LinphoneEngine(
+        AppGraph.callEngine = SignalCallEngine(
             context = this,
             contacts = AppGraph.contacts,
             settings = AppGraph.settings,
             rules = AppGraph.rules,
-            sipAccount = AppGraph.sipAccount,
             callLog = AppGraph.callLog,
             mediaGuard = AppGraph.mediaGuard,
-            ringer = Ringer(this),
+            prompts = AppGraph.prompts,
+            adminLog = AppGraph.adminLog,
         )
     }
 
@@ -94,11 +98,10 @@ class TabletteApp : Application() {
                 safely("blockCapture") { AppGraph.mediaGuard.blockCapture() }
                 safely("adminLog") { AppGraph.adminLog.append("système", "violation caméra/micro", details) }
             },
-            // Pendant un appel, Linphone peut ouvrir la capture audio avant la porte ZRTP :
-            // toleree seulement tant que le micro est coupe par le systeme (voir CaptureWatchdog).
+            // Sert seulement a formuler le message du journal ("hors appel" ou "pendant un appel").
             callInProgress = {
                 when (AppGraph.callEngine.state.value) {
-                    is CallUiState.Outgoing, is CallUiState.Verifying, is CallUiState.InCall -> true
+                    is CallUiState.Outgoing, is CallUiState.InCall -> true
                     else -> false
                 }
             },
@@ -130,5 +133,7 @@ class TabletteApp : Application() {
 
     private companion object {
         const val TAG = "Tablette/App"
+        /** SharedPreferences of the Linphone version's ZRTP trust (call/ZrtpGate.kt, removed). */
+        const val OLD_ZRTP_TRUST_PREFS = "zrtp_trust"
     }
 }

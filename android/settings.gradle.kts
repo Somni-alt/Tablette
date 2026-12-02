@@ -10,9 +10,6 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        maven("https://download.linphone.org/maven_repository") {
-            content { includeGroup("org.linphone") }
-        }
     }
 }
 rootProject.name = "tablette"

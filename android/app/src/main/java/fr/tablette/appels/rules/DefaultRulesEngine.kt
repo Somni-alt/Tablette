@@ -4,11 +4,11 @@ import fr.tablette.appels.core.Contact
 import fr.tablette.appels.core.ContactRepository
 import fr.tablette.appels.core.DailyWindow
 import fr.tablette.appels.core.DenyReason
+import fr.tablette.appels.core.PhoneNumbers
 import fr.tablette.appels.core.RuleDecision
 import fr.tablette.appels.core.RulesEngine
-import fr.tablette.appels.core.SettingsRepository
 import fr.tablette.appels.core.Settings
-import fr.tablette.appels.core.SipAddresses
+import fr.tablette.appels.core.SettingsRepository
 import java.time.Instant
 import java.time.ZoneId
 
@@ -35,14 +35,10 @@ class DefaultRulesEngine(
     /**
      * Order of checks: whitelist, permission, pause, call hours, attempt limit.
      * The contact is re-read from the repository by id: a stale or forged Contact object
-     * (unknown id, different SIP address, permission since removed) is refused.
+     * (unknown id, different phone number, permission since removed) is refused.
      */
     override fun canChildCall(contact: Contact, nowMs: Long): RuleDecision {
-        val stored = contacts.findById(contact.id) ?: return deny(DenyReason.NOT_WHITELISTED)
-        val target = SipAddresses.normalize(contact.sipAddress)
-        if (target == null || target != SipAddresses.normalize(stored.sipAddress)) {
-            return deny(DenyReason.NOT_WHITELISTED)
-        }
+        val stored = storedMatch(contact) ?: return deny(DenyReason.NOT_WHITELISTED)
         if (!stored.childCanCall || !contact.childCanCall) return deny(DenyReason.NOT_PERMITTED)
         val s = settings.settings.value
         if (isPaused(s, nowMs)) return deny(DenyReason.PAUSED)
@@ -52,18 +48,21 @@ class DefaultRulesEngine(
         return RuleDecision.Allow
     }
 
-    /** Order of checks: whitelist, permission, busy, pause, call hours. */
-    override fun canReceive(fromSipAddress: String, nowMs: Long, busy: Boolean): Pair<RuleDecision, Contact?> {
-        val from = SipAddresses.normalize(fromSipAddress) ?: return deny(DenyReason.NOT_WHITELISTED) to null
-        val contact = contacts.findBySip(from) ?: return deny(DenyReason.NOT_WHITELISTED) to null
-        // Double verification : le depot doit renvoyer exactement cette adresse.
-        if (SipAddresses.normalize(contact.sipAddress) != from) return deny(DenyReason.NOT_WHITELISTED) to null
-        if (!contact.canCallChild) return deny(DenyReason.NOT_PERMITTED) to contact
-        if (busy) return deny(DenyReason.BUSY) to contact
+    /**
+     * Order of checks: whitelist, permission, busy, pause, call hours.
+     * [caller] is the contact the call module recognised in Signal's notification; null (unknown
+     * caller, group call) is always refused. Like [canChildCall], it is re-read from the
+     * repository by id and must still have the same phone number.
+     */
+    override fun canReceive(caller: Contact?, nowMs: Long, busy: Boolean): RuleDecision {
+        if (caller == null) return deny(DenyReason.NOT_WHITELISTED)
+        val stored = storedMatch(caller) ?: return deny(DenyReason.NOT_WHITELISTED)
+        if (!stored.canCallChild || !caller.canCallChild) return deny(DenyReason.NOT_PERMITTED)
+        if (busy) return deny(DenyReason.BUSY)
         val s = settings.settings.value
-        if (isPaused(s, nowMs)) return deny(DenyReason.PAUSED) to contact
-        if (!isInCallHours(s, nowMs)) return deny(DenyReason.OUTSIDE_CALL_HOURS) to contact
-        return RuleDecision.Allow to contact
+        if (isPaused(s, nowMs)) return deny(DenyReason.PAUSED)
+        if (!isInCallHours(s, nowMs)) return deny(DenyReason.OUTSIDE_CALL_HOURS)
+        return RuleDecision.Allow
     }
 
     override fun recordAttempt(contactId: String, nowMs: Long) {
@@ -103,6 +102,13 @@ class DefaultRulesEngine(
     /** Attempts to this contact in the 10 minutes before nowMs (nowMs included). */
     private fun recentAttempts(contactId: String, nowMs: Long): Int = synchronized(lock) {
         attempts[contactId]?.count { it > nowMs - ATTEMPT_WINDOW_MS && it <= nowMs } ?: 0
+    }
+
+    /** The stored contact with the same id AND the same normalised phone number, or null. */
+    private fun storedMatch(contact: Contact): Contact? {
+        val stored = contacts.findById(contact.id) ?: return null
+        val phone = PhoneNumbers.normalize(contact.phoneNumber) ?: return null
+        return if (phone == PhoneNumbers.normalize(stored.phoneNumber)) stored else null
     }
 
     private fun deny(reason: DenyReason): RuleDecision = RuleDecision.Deny(reason)

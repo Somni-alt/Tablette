@@ -5,7 +5,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.BatteryManager
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
@@ -272,6 +277,54 @@ private fun isBatteryLow(intent: Intent): Boolean {
     val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
     if (level < 0 || scale <= 0) return false
     return plugged == 0 && level * 100 / scale <= LOW_BATTERY_PERCENT
+}
+
+/**
+ * True while Android has a default network with internet access (Wi-Fi or mobile data).
+ * Starts optimistic (true) and stays true if the network state cannot be read.
+ */
+@Composable
+fun rememberNetworkAvailable(): Boolean {
+    val context = LocalContext.current
+    var available by remember { mutableStateOf(true) }
+    DisposableEffect(context) {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        var current: Network? = null
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                current = network
+                available = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            }
+
+            override fun onLost(network: Network) {
+                if (current == null || network == current) available = false
+            }
+        }
+        val registered = try {
+            if (cm != null) {
+                available = cm.getNetworkCapabilities(cm.activeNetwork)
+                    ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                // Rappels sur le fil principal : l'etat Compose est modifie la ou il est lu.
+                cm.registerDefaultNetworkCallback(callback, Handler(Looper.getMainLooper()))
+                true
+            } else {
+                false
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Cannot watch the network", e)
+            available = true
+            false
+        }
+        onDispose {
+            if (registered) {
+                try {
+                    cm?.unregisterNetworkCallback(callback)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+    return available
 }
 
 /** Lets a voice play at most once per [intervalMs]. */

@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -32,7 +33,7 @@ private sealed interface RootScreen {
 /**
  * Switches between the child UI, the PIN screen and the admin UI.
  * The hidden corner gesture is only active while no call is in progress.
- * An incoming call always brings the child UI back, so the child can answer.
+ * A call (incoming above all) always brings the child UI back, so the child can answer.
  */
 @Composable
 fun AppRoot(activity: Activity) {
@@ -40,8 +41,10 @@ fun AppRoot(activity: Activity) {
     val callState by AppGraph.callEngine.state.collectAsStateWithLifecycle()
 
     LaunchedEffect(callState) {
-        if (callState is CallUiState.Incoming && screen != RootScreen.Child) {
-            (screen as? RootScreen.Admin)?.let { adminLog(it.slot.name, "admin_exit", "appel entrant") }
+        val inCall = callState is CallUiState.Incoming || callState is CallUiState.Outgoing ||
+            callState is CallUiState.InCall
+        if (inCall && screen != RootScreen.Child) {
+            (screen as? RootScreen.Admin)?.let { adminLog(it.slot.name, "admin_exit", "appel en cours") }
             screen = RootScreen.Child
         }
     }
@@ -65,7 +68,10 @@ fun AppRoot(activity: Activity) {
     }
 }
 
-/** Shown when the app could not assemble its modules (AppGraph not initialised). */
+/**
+ * Shown when the app could not assemble its modules (AppGraph not initialised): the "not ready"
+ * pictogram for the child (no voice: the voice module may be missing) and a hint for the adults.
+ */
 @Composable
 fun NotReadyScreen() {
     Column(
@@ -73,6 +79,7 @@ fun NotReadyScreen() {
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
+        NotReadyPictogram(Modifier.size(260.dp).padding(bottom = 24.dp))
         Text(
             text = "La tablette n'a pas pu démarrer. Redémarrez-la ; si le problème continue, " +
                 "réinstallez l'application.",

@@ -3,13 +3,14 @@ package fr.tablette.appels.ui
 import fr.tablette.appels.core.AdminSlot
 import fr.tablette.appels.core.Contact
 import fr.tablette.appels.core.Settings
+import java.util.Locale
 
 /*
  * Gouvernance de l'administration (docs/securite.md 3.10, test T14). Logique pure, testee.
  *
  * Quand les deux parents ont un code, toute modification qui ELARGIT l'acces (nouveau contact,
- * nouvel appareil, droit ajoute, nouvelle verification ZRTP, horaires ou limites plus larges)
- * demande aussi le code de l'autre parent. Retirer ou restreindre reste possible avec un seul code.
+ * nouveau numero, nom change, droit ajoute, horaires ou limites plus larges) demande aussi le
+ * code de l'autre parent. Retirer ou restreindre reste possible avec un seul code.
  */
 object Governance {
 
@@ -24,24 +25,28 @@ object Governance {
     fun maySetPin(actor: AdminSlot, target: AdminSlot, targetHasPin: Boolean): Boolean =
         actor == target || !targetHasPin
 
-    /** New contact, new SIP address (= new device to trust), or a call right switched on. */
+    /**
+     * New contact, new phone number (= another person or phone to trust), new name, or a call right
+     * switched on. The name counts: it is written in the address book, shown by Signal, and used to
+     * recognise an incoming caller when Signal gives no number.
+     */
     fun isWideningContactChange(before: Contact?, after: Contact): Boolean {
         if (before == null) return true
-        if (after.sipAddress != before.sipAddress) return true
+        if (after.phoneNumber != before.phoneNumber) return true
+        if (!sameDisplayName(after.displayName, before.displayName)) return true
         if (after.canCallChild && !before.canCallChild) return true
         if (after.childCanCall && !before.childCanCall) return true
         return false
     }
 
     /**
-     * True if [after] allows a call minute that [before] did not, or raises a limit
-     * (call duration, attempts, ZRTP gate delay). Lifting a pause is not counted: the pause is a
-     * temporary local control, lifting it returns to the hours both parents agreed on.
+     * True if [after] allows a call minute that [before] did not, or raises a limit (call duration,
+     * attempts). Lifting a pause is not counted: the pause is a temporary local control, lifting it
+     * returns to the hours both parents agreed on. The ring duration does not widen access.
      */
     fun isWideningSettingsChange(before: Settings, after: Settings): Boolean {
         if (after.maxCallMinutes > before.maxCallMinutes) return true
         if (after.maxAttemptsPer10Min > before.maxAttemptsPer10Min) return true
-        if (after.zrtpGateTimeoutSeconds > before.zrtpGateTimeoutSeconds) return true
         val was = allowedMinutes(before)
         val now = allowedMinutes(after)
         for (day in 1..7) {
@@ -76,3 +81,9 @@ object Governance {
 
     private const val MINUTES_PER_DAY = 24 * 60
 }
+
+/** Name compared like ContactRepository.findByDisplayName: case and extra spaces ignored. */
+fun normalizedDisplayName(name: String): String =
+    name.trim().replace(Regex("\\s+"), " ").lowercase(Locale.FRANCE)
+
+fun sameDisplayName(a: String, b: String): Boolean = normalizedDisplayName(a) == normalizedDisplayName(b)

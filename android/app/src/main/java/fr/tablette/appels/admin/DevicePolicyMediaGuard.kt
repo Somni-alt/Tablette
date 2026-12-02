@@ -13,13 +13,17 @@ import kotlinx.coroutines.flow.asStateFlow
 /**
  * Verrous systeme de la camera et du micro (docs/securite.md 3.5).
  *
+ * - Ils valent pour toutes les applis, Signal compris : c'est ce qui empeche Signal d'ouvrir la
+ *   camera ou le micro sans l'appui de l'enfant.
  * - Etat par defaut : bloque (des la construction).
+ * - Leves seulement juste apres l'appui de l'enfant sur un bouton vert (appeler ou repondre).
  * - Seule cette classe appelle DevicePolicyManager.setCameraDisabled.
  * - Sans role de gestionnaire (developpement) : les verrous du systeme sont ignores et seul
  *   l'etat change. La coupure du micro par AudioManager reste appliquee (elle ne demande pas
  *   le role de gestionnaire) pour que le deroule d'appel se comporte comme sur la tablette.
  *
- * A appeler aussi a chaque fin d'appel, dans onDestroy et dans le gestionnaire d'exceptions.
+ * blockCapture() a appeler aussi a chaque fin d'appel, a chaque delai depasse, dans onDestroy et
+ * dans le gestionnaire d'exceptions.
  */
 class DevicePolicyMediaGuard(context: Context) : MediaGuard {
 
@@ -56,7 +60,10 @@ class DevicePolicyMediaGuard(context: Context) : MediaGuard {
         }
     }
 
-    /** Appele seulement apres l'appui de l'enfant et la porte ZRTP (docs/securite.md 3.4). */
+    /**
+     * Appele seulement juste apres l'appui de l'enfant sur un bouton vert, avant de lancer l'appel
+     * Signal ou d'envoyer sa reponse (docs/securite.md 3.5).
+     */
     @Synchronized
     override fun allowCapture() {
         val dpm = deviceOwnerDpm()

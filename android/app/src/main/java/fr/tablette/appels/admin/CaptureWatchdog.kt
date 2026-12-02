@@ -18,16 +18,19 @@ import kotlinx.coroutines.launch
 /**
  * Chien de garde de la camera et du micro (docs/securite.md 3.5).
  *
- * Signale une violation quand, alors que guard.captureAllowed est faux :
- * - une camera est ouverte (par n'importe quelle appli, la notre comprise) ;
- * - un enregistrement audio est actif hors appel ;
- * - un enregistrement audio est actif pendant un appel alors que le micro n'est pas coupe
- *   par le systeme (verrou leve sans autorisation).
+ * Les verrous de DevicePolicyMediaGuard valent pour toutes les applis, Signal compris. Tant que
+ * guard.captureAllowed est faux (pas d'appui de l'enfant sur un bouton vert), une violation est
+ * signalee quand :
+ * - une camera est ouverte, par n'importe quelle appli (Signal, la notre ou une autre) ;
+ * - un enregistrement audio actif n'est pas muet : le micro n'est pas coupe par le systeme
+ *   (verrou leve sans autorisation).
  *
- * Pendant la verification ZRTP, linphone-sdk peut deja ouvrir la capture audio : c'est permis
- * tant que le micro est coupe par le systeme. callInProgress doit donc renvoyer vrai pendant
- * les etats Outgoing, Verifying et InCall. Par defaut (faux), toute capture audio non autorisee
- * est une violation.
+ * Toleree : une capture audio pendant que le micro est coupe par le systeme (elle n'enregistre
+ * que du silence) ; Signal peut par exemple preparer son audio pendant la sonnerie, avant l'appui
+ * de l'enfant. Pendant un appel autorise (captureAllowed vrai), rien n'est signale.
+ *
+ * callInProgress sert seulement a formuler le message du journal ("hors appel" ou "pendant un
+ * appel"). Il peut renvoyer vrai pendant les etats Outgoing, Incoming et InCall du moteur d'appel.
  *
  * Apres chaque retour a l'etat bloque, on laisse RELEASE_GRACE_MS a la camera et au micro pour
  * se fermer (test T10 : moins de 2 secondes), puis on reverifie.
@@ -58,7 +61,7 @@ class CaptureWatchdog(
     private val cameraCallback = object : CameraManager.AvailabilityCallback() {
         override fun onCameraUnavailable(cameraId: String) {
             openCameras += cameraId
-            if (mustBeIdle()) violation("Caméra ouverte hors appel (caméra $cameraId)")
+            if (mustBeIdle()) violation("Caméra ouverte sans autorisation (caméra $cameraId)")
         }
 
         override fun onCameraAvailable(cameraId: String) {
@@ -75,7 +78,7 @@ class CaptureWatchdog(
 
     private val recheckAfterGrace = Runnable {
         if (!mustBeIdle()) return@Runnable
-        if (openCameras.isNotEmpty()) violation("Caméra encore ouverte hors appel")
+        if (openCameras.isNotEmpty()) violation("Caméra encore ouverte après la fin de l'autorisation")
         checkAudio()
     }
 
@@ -154,10 +157,20 @@ class CaptureWatchdog(
         } catch (e: Exception) {
             false
         }
-        when {
-            !callInProgress() -> violation("Micro utilisé hors appel")
-            !micMutedBySystem -> violation("Micro actif avant l'autorisation (micro non coupé par le système)")
+        // Micro coupe par le systeme : la capture n'enregistre que du silence, toleree.
+        if (micMutedBySystem) return
+        val inCall = try {
+            callInProgress()
+        } catch (e: Exception) {
+            false
         }
+        violation(
+            if (inCall) {
+                "Micro actif pendant un appel avant l'autorisation (micro non coupé par le système)"
+            } else {
+                "Micro actif hors appel (micro non coupé par le système)"
+            },
+        )
     }
 
     private fun violation(reason: String) {

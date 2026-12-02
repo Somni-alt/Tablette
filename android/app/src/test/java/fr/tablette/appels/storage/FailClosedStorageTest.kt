@@ -1,6 +1,8 @@
 package fr.tablette.appels.storage
 
 import fr.tablette.appels.core.AdminSlot
+import fr.tablette.appels.core.Contact
+import fr.tablette.appels.core.DailyWindow
 import fr.tablette.appels.core.Settings
 import java.io.File
 import java.io.IOException
@@ -13,7 +15,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
-/** Constat 4 : un fichier de codes ou d'horaires illisible ne doit jamais ouvrir l'acces. */
+/** Constat 4 : un fichier de codes, d'horaires ou de contacts illisible ne doit jamais ouvrir l'acces. */
 class FailClosedStorageTest {
 
     @get:Rule
@@ -114,5 +116,54 @@ class FailClosedStorageTest {
         val repo = FileSettingsRepository(tmp.root)
         repo.update { Settings() }
         assertEquals(Settings(), FileSettingsRepository(tmp.root).settings.value)
+    }
+
+    @Test
+    fun oldSettingsFile_withLinphoneKeys_isStillRead() {
+        File(tmp.root, "settings.json").writeText(
+            """{"callWindows":{"1":[{"startMinute":540,"endMinute":600}]},"maxCallMinutes":15,"zrtpGateTimeoutSeconds":10}""",
+        )
+        val s = FileSettingsRepository(tmp.root).settings.value
+        assertEquals(15, s.maxCallMinutes)
+        assertEquals(mapOf(1 to listOf(DailyWindow(540, 600))), s.callWindows)
+        assertFalse(File(tmp.root, "settings.json.bad").exists())
+    }
+
+    @Test
+    fun corruptContacts_meanNobodyIsWhitelisted_nowAndAfterARestart() {
+        val papa = Contact(id = "papa", displayName = "Papa", label = "PAPA", phoneNumber = "+33612345678")
+        FileContactRepository(tmp.root).upsert(papa)
+        File(tmp.root, "contacts.json").writeText("[{ not json")
+
+        val repo = FileContactRepository(tmp.root)
+        assertTrue(repo.contacts.value.isEmpty())
+        assertNull(repo.findByPhone("+33612345678"))
+        assertNull(repo.findByDisplayName("Papa"))
+        assertNull(repo.findById("papa"))
+        assertTrue(File(tmp.root, "contacts.json.bad").exists())
+        assertTrue(FileContactRepository(tmp.root).contacts.value.isEmpty())
+    }
+
+    @Test
+    fun contactsFileThatIsNotAList_meansNobodyIsWhitelisted() {
+        File(tmp.root, "contacts.json").writeText("""{"id":"papa","displayName":"Papa","label":"PAPA","phoneNumber":"+33612345678"}""")
+        assertTrue(FileContactRepository(tmp.root).contacts.value.isEmpty())
+    }
+
+    @Test
+    fun legacySipAccountFile_isDeleted() {
+        File(tmp.root, "sip_account.json").writeText("""{"username":"u","password":"p","domain":"d"}""")
+        File(tmp.root, "sip_account.json.bad").writeText("x")
+        File(tmp.root, "linphonerc").writeText("[auth_info_0]\npasswd=p")
+        File(tmp.root, "zrtp-secrets.db").writeText("x")
+        File(tmp.root, "contacts.json").writeText("[]")
+        assertEquals(4, LegacyCleanup.deleteObsoleteFiles(tmp.root))
+        assertFalse(File(tmp.root, "sip_account.json").exists())
+        assertFalse(File(tmp.root, "sip_account.json.bad").exists())
+        assertFalse(File(tmp.root, "linphonerc").exists())
+        assertFalse(File(tmp.root, "zrtp-secrets.db").exists())
+        assertTrue(File(tmp.root, "contacts.json").exists())
+        // Deuxieme appel : rien a faire, aucune erreur.
+        assertEquals(0, LegacyCleanup.deleteObsoleteFiles(tmp.root))
     }
 }

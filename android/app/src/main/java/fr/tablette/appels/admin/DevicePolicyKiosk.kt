@@ -4,15 +4,18 @@ import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.KeyguardManager
+import android.app.NotificationManager
 import android.app.admin.DevicePolicyManager
 import android.app.admin.SystemUpdatePolicy
 import android.app.role.RoleManager
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
@@ -25,11 +28,17 @@ import android.view.inputmethod.InputMethodManager
 import fr.tablette.appels.BuildConfig
 import fr.tablette.appels.core.AppGraph
 import fr.tablette.appels.core.KioskController
+import fr.tablette.appels.core.SIGNAL_PACKAGE
 import fr.tablette.appels.kiosk.MainActivity
 
 /**
  * Regles du gestionnaire de l'appareil : kiosque, restrictions, applications masquees.
  * References : docs/securite.md 3.2, 3.5, 3.8, 3.12 et docs/architecture.md 4.2.
+ *
+ * Version Signal : l'application Signal officielle (SIGNAL_PACKAGE) transporte les appels. Elle est
+ * admise en mode verrouille (son ecran d'appel s'ouvre dans notre tache verrouillee), jamais
+ * masquee, et c'est la seule appli a qui la camera et le micro sont accordes. Les verrous du
+ * systeme (DevicePolicyMediaGuard) les bloquent quand meme pour elle hors appel.
  *
  * - Sans role de gestionnaire (emulateur, developpement) : aucune regle, juste un message dans les logs.
  * - La camera et le micro du systeme ne sont PAS geres ici mais par DevicePolicyMediaGuard.
@@ -45,6 +54,10 @@ class DevicePolicyKiosk(context: Context) : KioskController {
     private val ownPackage = app.packageName
     private val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    init {
+        recoverSignalSetup()
+    }
+
     /** Erreurs de la derniere application des regles (vide = tout est passe). Conservees entre deux demarrages. */
     val lastErrors: List<String>
         get() = prefs.getStringSet(KEY_LAST_ERRORS, emptySet()).orEmpty().sorted()
@@ -52,8 +65,14 @@ class DevicePolicyKiosk(context: Context) : KioskController {
     /** Paquets masques par nous (pour l'ecran administrateur). */
     fun hiddenPackages(): Set<String> = prefs.getStringSet(KEY_HIDDEN, emptySet()).orEmpty().toSet()
 
-    /** Vrai entre enterMaintenance() et le retour dans l'application. */
+    /**
+     * Vrai entre enterMaintenance() / enterSignalSetup() et le retour dans l'application.
+     * Le module d'appel ne doit pas ramener le kiosque au premier plan pendant ce temps.
+     */
     fun isInMaintenance(): Boolean = maintenanceActive
+
+    /** Vrai pendant le mode inscription Signal (sous-cas de la maintenance). */
+    fun isInSignalSetup(): Boolean = isSignalSetupOpen()
 
     override fun isDeviceOwner(): Boolean =
         try {
@@ -61,6 +80,8 @@ class DevicePolicyKiosk(context: Context) : KioskController {
         } catch (e: Exception) {
             false
         }
+
+    private fun deviceOwnerDpm(): DevicePolicyManager? = dpm?.takeIf { isDeviceOwner() }
 
     // -----------------------------------------------------------------------
     // Application des regles
@@ -83,9 +104,10 @@ class DevicePolicyKiosk(context: Context) : KioskController {
             }
         }
 
-        // Mode verrouille, sans aucune fonction systeme (docs/securite.md 3.8).
+        // Mode verrouille, sans aucune fonction systeme (docs/securite.md 3.8). Signal y est admis :
+        // ses ecrans d'appel s'ouvrent dans notre tache verrouillee.
         step("mode verrouillé") {
-            dpm.setLockTaskPackages(admin, arrayOf(ownPackage))
+            dpm.setLockTaskPackages(admin, arrayOf(ownPackage, SIGNAL_PACKAGE))
             dpm.setLockTaskFeatures(admin, LOCK_TASK_FEATURES)
         }
 
@@ -106,10 +128,13 @@ class DevicePolicyKiosk(context: Context) : KioskController {
         step("captures d'écran") { dpm.setScreenCaptureDisabled(admin, true) }
 
         for (restriction in userRestrictions()) {
+            // Mode inscription Signal : les SMS restent permis jusqu'a sa fin (code de verification).
+            if (restriction == UserManager.DISALLOW_SMS && isSignalSetupOpen()) continue
             step(restriction) { dpm.addUserRestriction(admin, restriction) }
         }
 
         // Nos propres permissions, accordees sans dialogue (l'enfant ne sait pas lire).
+        // Plus de camera ni de micro pour notre appli : c'est Signal qui les utilise.
         for (permission in OWN_PERMISSIONS) {
             step(permission) {
                 val ok = dpm.setPermissionGrantState(
@@ -118,6 +143,10 @@ class DevicePolicyKiosk(context: Context) : KioskController {
                 if (!ok) errors += "$permission : refusée"
             }
         }
+
+        // Signal : rendu visible s'il avait ete masque, permissions accordees sans dialogue.
+        // Avant le refus aux autres applis et le masquage (un paquet masque est invisible).
+        step("Signal") { prepareSignal(dpm, errors) }
 
         // Aucun service d'accessibilite tiers (ils peuvent lire et piloter l'ecran).
         step("accessibilité") {
@@ -192,6 +221,55 @@ class DevicePolicyKiosk(context: Context) : KioskController {
     }
 
     /**
+     * Signal n'est jamais masque (une version precedente de notre appli a pu le faire) et recoit
+     * ses permissions sans dialogue. Une permission que cette version de Signal ne demande pas est
+     * ignoree. Signal absent (avant son installation par cable) : rien a faire, le rapport
+     * d'integrite le signale.
+     */
+    private fun prepareSignal(dpm: DevicePolicyManager, errors: MutableList<String>) {
+        val info = signalPackageInfo()
+        if (info == null) {
+            Log.i(TAG, "Signal n'est pas installe : rien a preparer")
+            return
+        }
+        // Le gestionnaire de permissions ne voit pas un paquet masque : d'abord le rendre visible.
+        if (dpm.isApplicationHidden(admin, SIGNAL_PACKAGE)) {
+            dpm.setApplicationHidden(admin, SIGNAL_PACKAGE, false)
+            if (dpm.isApplicationHidden(admin, SIGNAL_PACKAGE)) {
+                errors += "Signal : impossible de l'afficher"
+                return
+            }
+        }
+        val requested = info.requestedPermissions.orEmpty().toSet()
+        val failed = mutableListOf<String>()
+        for (permission in SIGNAL_PERMISSIONS) {
+            if (permission !in requested) continue
+            val ok = try {
+                dpm.setPermissionGrantState(
+                    admin, SIGNAL_PACKAGE, permission, DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED,
+                )
+            } catch (e: SecurityException) {
+                false
+            }
+            if (!ok) failed += permission.substringAfterLast('.')
+        }
+        if (failed.isNotEmpty()) errors += "permissions refusées à Signal : ${failed.joinToString()}"
+    }
+
+    /** Signal installe pour cet utilisateur (masque ou non), avec ses permissions demandees, ou null. */
+    private fun signalPackageInfo(): PackageInfo? =
+        try {
+            pm.getPackageInfo(
+                SIGNAL_PACKAGE,
+                PackageManager.PackageInfoFlags.of(
+                    (PackageManager.MATCH_UNINSTALLED_PACKAGES or PackageManager.GET_PERMISSIONS).toLong(),
+                ),
+            ).takeIf { ((it.applicationInfo?.flags ?: 0) and ApplicationInfo.FLAG_INSTALLED) != 0 }
+        } catch (e: Exception) { // NameNotFoundException : pas installe
+            null
+        }
+
+    /**
      * Masque toutes les applications lancables sauf la notre et une petite liste a garder.
      * Un paquet masque disparait des requetes : on garde donc la liste en memoire persistante.
      */
@@ -199,10 +277,20 @@ class DevicePolicyKiosk(context: Context) : KioskController {
         val keep = keepVisiblePackages()
         val launchable = launcherPackages() - keep
         val hidden = hiddenPackages().toMutableSet()
+        // Paquet a garder mais masque par une version precedente (Signal par exemple) : rendu visible.
+        for (pkg in hidden intersect keep) {
+            try {
+                dpm.setApplicationHidden(admin, pkg, false)
+            } catch (e: Exception) {
+                Log.w(TAG, "Impossible d'afficher $pkg", e)
+            }
+            hidden -= pkg
+        }
         val notHidden = mutableListOf<String>()
         for (pkg in (launchable + hidden + SETTINGS_PACKAGE) - keep) {
             // Le parent est en train d'utiliser les Reglages : on les remasquera a la sortie.
-            if (pkg == SETTINGS_PACKAGE && maintenanceActive) continue
+            // (Le mode inscription Signal, lui, n'affiche jamais les Reglages.)
+            if (pkg == SETTINGS_PACKAGE && maintenanceActive && !signalSetupActive) continue
             dpm.setApplicationHidden(admin, pkg, true) // renvoie false si deja masque
             when {
                 dpm.isApplicationHidden(admin, pkg) -> hidden += pkg
@@ -217,7 +305,8 @@ class DevicePolicyKiosk(context: Context) : KioskController {
     }
 
     /**
-     * Refuse CAMERA et RECORD_AUDIO a tous les autres paquets (docs/securite.md 3.12).
+     * Refuse CAMERA et RECORD_AUDIO a tous les paquets sauf Signal (docs/securite.md 3.12), notre
+     * appli comprise : elle n'en a plus besoin depuis que Signal porte les appels.
      * Un paquet deja masque (appareil provisionne avant ce correctif) est demasque le temps du refus,
      * puis remasque aussitot : le gestionnaire de permissions ne voit pas les paquets masques.
      */
@@ -259,9 +348,9 @@ class DevicePolicyKiosk(context: Context) : KioskController {
     }
 
     /**
-     * Autres paquets qui detiennent encore CAMERA ou RECORD_AUDIO. On ne touche pas aux paquets
-     * systeme essentiels ni aux applis persistantes (un plantage en boucle declencherait le
-     * mode de secours d'Android).
+     * Paquets autres que Signal qui detiennent encore CAMERA ou RECORD_AUDIO (notre appli comprise).
+     * On ne touche pas aux paquets systeme essentiels ni aux applis persistantes (un plantage en
+     * boucle declencherait le mode de secours d'Android).
      */
     private fun packagesHoldingSensors(): List<String> = packagesHoldingSensorsInfo().map { it.packageName }
 
@@ -280,7 +369,7 @@ class DevicePolicyKiosk(context: Context) : KioskController {
             val flags = info.applicationInfo?.flags ?: 0
             val persistent = (flags and ApplicationInfo.FLAG_PERSISTENT) != 0
             val installed = (flags and ApplicationInfo.FLAG_INSTALLED) != 0
-            installed && info.packageName != ownPackage && info.packageName !in SENSOR_EXEMPT && !persistent
+            installed && info.packageName != SIGNAL_PACKAGE && info.packageName !in SENSOR_EXEMPT && !persistent
         }
 
     private fun canSeeAllPackages(): Boolean =
@@ -350,7 +439,7 @@ class DevicePolicyKiosk(context: Context) : KioskController {
      */
     fun enterMaintenance(activity: Activity, target: Intent, allowUsbDebugging: Boolean = false) {
         maintenanceActive = true
-        scheduleMaintenanceTimeout()
+        scheduleMaintenanceTimeout(MAINTENANCE_TIMEOUT_MS)
         Log.i(TAG, "Debut du mode maintenance (USB : $allowUsbDebugging)")
         try {
             activity.stopLockTask()
@@ -387,16 +476,123 @@ class DevicePolicyKiosk(context: Context) : KioskController {
     }
 
     /**
+     * Mode inscription Signal (code parent verifie par l'appelant) : un parent inscrit Signal avec
+     * le numero de la carte SIM. Signal verifie ce numero par SMS ou par un appel vocal, donc :
+     * - sortie du mode verrouille, DISALLOW_SMS leve, appels telephoniques entrants acceptes par
+     *   RejectAllCallsService (fenetre SignalSetupWindow) ;
+     * - rien d'autre n'est affiche (ni Reglages, ni autre appli), puis Signal s'ouvre ;
+     * - fin par exitMaintenance (retour dans l'application) ou automatiquement apres 15 minutes.
+     * Sans Signal installe : rien ne change, l'evenement est inscrit au journal d'administration.
+     */
+    override fun enterSignalSetup(activity: Activity) {
+        val dpm = deviceOwnerDpm()
+        // Signal n'est jamais masque ; ceinture et bretelles avant de demander son ecran de lancement.
+        if (dpm != null && signalPackageInfo() != null) {
+            try {
+                if (dpm.isApplicationHidden(admin, SIGNAL_PACKAGE)) dpm.setApplicationHidden(admin, SIGNAL_PACKAGE, false)
+            } catch (e: Exception) {
+                Log.w(TAG, "Impossible d'afficher Signal", e)
+            }
+        }
+        val launch = try {
+            pm.getLaunchIntentForPackage(SIGNAL_PACKAGE)
+        } catch (e: Exception) {
+            null
+        }
+        if (launch == null) {
+            Log.w(TAG, "Signal introuvable : mode inscription annule")
+            adminLog(SETUP_REFUSED_ACTION, "Signal n'est pas installé")
+            return
+        }
+
+        // La fenetre d'abord : RejectAllCallsService la lit pour l'appel vocal de verification.
+        SignalSetupWindow.open(app, System.currentTimeMillis() + SignalSetupWindow.DURATION_MS)
+        signalSetupActive = true
+        maintenanceActive = true
+        scheduleMaintenanceTimeout(SignalSetupWindow.DURATION_MS)
+        Log.i(TAG, "Debut du mode inscription Signal")
+        adminLog(SETUP_START_ACTION, "SMS et appels téléphoniques entrants autorisés 15 minutes au plus")
+
+        try {
+            activity.stopLockTask()
+        } catch (e: Exception) {
+            Log.w(TAG, "stopLockTask a echoue", e)
+        }
+        if (dpm != null) {
+            try {
+                dpm.clearUserRestriction(admin, UserManager.DISALLOW_SMS)
+            } catch (e: Exception) {
+                Log.w(TAG, "Impossible d'autoriser les SMS", e)
+            }
+        } else {
+            Log.w(TAG, "Pas gestionnaire de l'appareil : inscription Signal sans regles a lever")
+        }
+        try {
+            activity.startActivity(Intent(launch).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) { // ActivityNotFoundException, SecurityException
+            Log.w(TAG, "Signal ne s'ouvre pas : retour au kiosque")
+            exitMaintenance(activity)
+        }
+    }
+
+    /**
      * Appelee sur le fil principal (onResume, bouton du mode administrateur) : verrouille tout de
-     * suite (le mode verrouille bloque deja toute sortie), puis remasque les Reglages et recoupe
-     * l'USB hors du fil principal (applyPolicies peut prendre plusieurs secondes : risque d'ANR).
+     * suite (le mode verrouille bloque deja toute sortie), referme le mode inscription Signal s'il
+     * etait ouvert, puis remasque les Reglages et recoupe l'USB hors du fil principal
+     * (applyPolicies peut prendre plusieurs secondes : risque d'ANR).
      */
     override fun exitMaintenance(activity: Activity) {
         maintenanceActive = false
         cancelMaintenanceTimeout()
+        if (closeSignalSetup()) adminLog(SETUP_END_ACTION, "retour au kiosque")
         Log.i(TAG, "Fin du mode maintenance")
         lockNow(activity)
         applyPoliciesInBackground()
+    }
+
+    /** Fenetre d'inscription Signal ouverte par ce processus et pas encore expiree. */
+    private fun isSignalSetupOpen(): Boolean = signalSetupActive && SignalSetupWindow.isOpen(app)
+
+    /**
+     * Referme le mode inscription Signal : fenetre effacee, SMS de nouveau interdits tout de suite
+     * (applyPolicies les reinterdit aussi). Renvoie vrai s'il etait ouvert.
+     */
+    private fun closeSignalSetup(): Boolean {
+        val wasOpen = signalSetupActive || SignalSetupWindow.untilMs(app) != 0L
+        if (!wasOpen) return false
+        signalSetupActive = false
+        SignalSetupWindow.close(app)
+        deviceOwnerDpm()?.let { dpm ->
+            try {
+                dpm.addUserRestriction(admin, UserManager.DISALLOW_SMS)
+            } catch (e: Exception) {
+                Log.w(TAG, "Impossible de reinterdire les SMS", e)
+            }
+        }
+        Log.i(TAG, "Fin du mode inscription Signal")
+        return true
+    }
+
+    /**
+     * Notre appli est en arriere-plan pendant l'inscription : Android peut arreter son processus.
+     * A la reconstruction (TabletteApp), on reprend le minuteur pour le temps restant, ou on
+     * referme tout si la fenetre a expire entre-temps.
+     */
+    private fun recoverSignalSetup() {
+        if (signalSetupActive) return // meme processus (autre instance) : deja suivi
+        val untilMs = SignalSetupWindow.untilMs(app)
+        if (untilMs == 0L) return
+        val now = System.currentTimeMillis()
+        if (SignalSetupWindow.isOpen(untilMs, now)) {
+            Log.i(TAG, "Mode inscription Signal repris apres un redemarrage du processus")
+            signalSetupActive = true
+            maintenanceActive = true
+            scheduleMaintenanceTimeout(untilMs - now)
+        } else {
+            closeSignalSetup()
+            adminLog(SETUP_END_ACTION, "fin automatique (délai dépassé)")
+            mainHandler.post { bringKioskToFront() }
+        }
     }
 
     private fun applyPoliciesInBackground() {
@@ -409,35 +605,93 @@ class DevicePolicyKiosk(context: Context) : KioskController {
         }, "policies").start()
     }
 
-    private fun scheduleMaintenanceTimeout() {
+    /**
+     * Retour automatique au kiosque : 10 minutes en maintenance, 15 minutes en inscription Signal.
+     *
+     * Handler.postDelayed compte le temps d'eveil seulement (il s'arrete en veille profonde) : une
+     * tablette oubliee ecran eteint resterait hors du kiosque bien plus longtemps. L'heure limite
+     * est donc aussi verifiee a chaque allumage de l'ecran (avant que l'enfant ne la touche).
+     */
+    private fun scheduleMaintenanceTimeout(delayMs: Long) {
         cancelMaintenanceTimeout()
+        maintenanceDeadlineMs = System.currentTimeMillis() + delayMs
         val r = Runnable {
+            maintenanceTimeout = null
+            unregisterWakeCheck()
             if (!maintenanceActive) return@Runnable
             Log.w(TAG, "Maintenance oubliee : retour automatique au kiosque")
             maintenanceActive = false
-            try {
-                AppGraph.adminLog.append("système", "maintenance_timeout", "retour automatique au kiosque après 10 minutes")
-            } catch (e: Exception) {
-                Log.w(TAG, "Journal d'administration indisponible", e)
+            if (closeSignalSetup()) {
+                adminLog(SETUP_END_ACTION, "fin automatique, retour au kiosque")
+            } else {
+                adminLog("maintenance_timeout", "retour automatique au kiosque après 10 minutes")
             }
             // Remasque les Reglages (ce qui les ferme) et recoupe l'USB, meme si l'activite ne revient pas.
             applyPoliciesInBackground()
-            try {
-                app.startActivity(
-                    Intent(app, MainActivity::class.java)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
-                )
-            } catch (e: Exception) {
-                Log.w(TAG, "Impossible de ramener le kiosque au premier plan", e)
-            }
+            bringKioskToFront()
         }
         maintenanceTimeout = r
-        mainHandler.postDelayed(r, MAINTENANCE_TIMEOUT_MS)
+        mainHandler.postDelayed(r, delayMs)
+        registerWakeCheck()
     }
 
     private fun cancelMaintenanceTimeout() {
         maintenanceTimeout?.let { mainHandler.removeCallbacks(it) }
         maintenanceTimeout = null
+        unregisterWakeCheck()
+    }
+
+    /** Ecran allume : si l'heure limite (horloge murale) est passee, retour au kiosque tout de suite. */
+    private fun registerWakeCheck() {
+        if (wakeReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent?) {
+                val pending = maintenanceTimeout ?: return
+                if (System.currentTimeMillis() < maintenanceDeadlineMs) return
+                Log.w(TAG, "Delai de maintenance depasse pendant la veille : retour au kiosque")
+                mainHandler.removeCallbacks(pending)
+                pending.run()
+            }
+        }
+        val filter = IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_USER_PRESENT) }
+        try {
+            // Diffusions protegees du systeme ; le recepteur ne fait que refermer le mode (sens sur).
+            app.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+            wakeReceiver = receiver
+        } catch (e: Exception) {
+            Log.w(TAG, "Impossible de surveiller l'allumage de l'ecran", e)
+        }
+    }
+
+    private fun unregisterWakeCheck() {
+        val receiver = wakeReceiver ?: return
+        wakeReceiver = null
+        try {
+            app.unregisterReceiver(receiver)
+        } catch (e: Exception) {
+            Log.w(TAG, "Recepteur d'allumage deja retire", e)
+        }
+    }
+
+    /** Demarrage depuis l'arriere-plan : demande l'autorisation de superposition (SYSTEM_ALERT_WINDOW). */
+    private fun bringKioskToFront() {
+        try {
+            app.startActivity(
+                Intent(app, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Impossible de ramener le kiosque au premier plan", e)
+        }
+    }
+
+    /** Journal d'administration, si AppGraph l'a deja assemble. */
+    private fun adminLog(action: String, details: String) {
+        try {
+            AppGraph.adminLog.append("système", action, details)
+        } catch (e: Exception) { // y compris UninitializedPropertyAccessException
+            Log.w(TAG, "Journal d'administration indisponible", e)
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -547,6 +801,8 @@ class DevicePolicyKiosk(context: Context) : KioskController {
         val um = app.getSystemService(UserManager::class.java)
         val am = app.getSystemService(ActivityManager::class.java)
         val keyguard = app.getSystemService(KeyguardManager::class.java)
+        val nm = app.getSystemService(NotificationManager::class.java)
+        val signalInstalled = signalPackageInfo() != null
 
         fun safely(block: () -> Boolean): Boolean =
             try {
@@ -558,6 +814,8 @@ class DevicePolicyKiosk(context: Context) : KioskController {
             restrictions.all { r -> safely { um?.hasUserRestriction(r) == true } }
         fun granted(permission: String): Boolean =
             app.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+        fun grantedToSignal(permission: String): Boolean =
+            pm.checkPermission(permission, SIGNAL_PACKAGE) == PackageManager.PERMISSION_GRANTED
 
         return linkedMapOf(
             "Gestionnaire de l'appareil actif" to owner,
@@ -570,16 +828,34 @@ class DevicePolicyKiosk(context: Context) : KioskController {
                 safely { owner && keyguard?.isDeviceSecure == false && lastErrors.none { it.startsWith(KEYGUARD_LABEL) } },
             "Barre d'état désactivée" to safely { owner && dpm?.isStatusBarDisabled == true },
             "Captures d'écran bloquées" to safely { dpm?.getScreenCaptureDisabled(admin) == true },
+            // Signal, qui porte les appels.
+            "Signal installé" to signalInstalled,
+            "Signal autorisé en mode verrouillé" to safely { dpm?.isLockTaskPermitted(SIGNAL_PACKAGE) == true },
+            "Signal non masqué" to
+                safely { owner && signalInstalled && dpm?.isApplicationHidden(admin, SIGNAL_PACKAGE) == false },
+            "Caméra et micro accordés à Signal" to
+                safely { grantedToSignal(Manifest.permission.CAMERA) && grantedToSignal(Manifest.permission.RECORD_AUDIO) },
+            "Signal exempté de l'optimisation de batterie" to
+                safely { BatteryOptimization.isIgnoring(app, SIGNAL_PACKAGE) },
+            "Accès aux notifications accordé" to
+                safely { nm?.isNotificationListenerAccessGranted(ComponentName(app, NOTIFICATION_LISTENER_CLASS)) == true },
+            "Retour au premier plan autorisé" to safely { Settings.canDrawOverlays(app) },
+            "Contacts et lancement d'appel autorisés à notre appli" to
+                (granted(Manifest.permission.READ_CONTACTS) && granted(Manifest.permission.WRITE_CONTACTS) &&
+                    granted(Manifest.permission.CALL_PHONE)),
+            "Notifications autorisées à notre appli" to granted(Manifest.permission.POST_NOTIFICATIONS),
+            "Mode inscription Signal inactif" to (!signalSetupActive && !SignalSetupWindow.isOpen(app)),
+            // Camera et micro : verrous du systeme, valables pour Signal aussi.
             "Caméra coupée par le système (hors appel)" to safely { dpm?.getCameraDisabled(admin) == true },
             "Micro coupé par le système (hors appel)" to restricted(UserManager.DISALLOW_UNMUTE_MICROPHONE),
-            "Caméra autorisée à notre appli" to granted(Manifest.permission.CAMERA),
-            "Micro autorisé à notre appli" to granted(Manifest.permission.RECORD_AUDIO),
-            "Notifications autorisées à notre appli" to granted(Manifest.permission.POST_NOTIFICATIONS),
             "Remise à zéro et mode sans échec bloqués" to
                 restricted(UserManager.DISALLOW_FACTORY_RESET, UserManager.DISALLOW_SAFE_BOOT),
             "Appels et SMS classiques bloqués" to
                 restricted(UserManager.DISALLOW_OUTGOING_CALLS, UserManager.DISALLOW_SMS),
-            "Appels téléphoniques entrants refusés" to safely { !hasVoiceTelephony() || isCallScreeningRoleHeld() },
+            "Appels téléphoniques entrants refusés" to safely {
+                !hasVoiceTelephony() ||
+                    (isCallScreeningRoleHeld() && granted(Manifest.permission.ANSWER_PHONE_CALLS))
+            },
             "Réseau 2G interdit" to restricted(UserManager.DISALLOW_CELLULAR_2G),
             "Bluetooth coupé" to restricted(UserManager.DISALLOW_BLUETOOTH, UserManager.DISALLOW_BLUETOOTH_SHARING),
             "Transfert de fichiers USB bloqué" to
@@ -627,6 +903,8 @@ class DevicePolicyKiosk(context: Context) : KioskController {
         /**
          * DISALLOW_CREATE_WINDOWS n'est pas pose dans ce prototype (consigne de l'etape admin).
          * TODO: docs/securite.md 3.12 le demande : trancher, puis passer a true et tester (T12).
+         *   Verifier alors que notre appli revient toujours au premier plan apres un appel Signal
+         *   (elle s'appuie sur l'autorisation SYSTEM_ALERT_WINDOW pour demarrer depuis l'arriere-plan).
          */
         private const val DISALLOW_OVERLAY_WINDOWS = false
 
@@ -644,6 +922,10 @@ class DevicePolicyKiosk(context: Context) : KioskController {
 
         private val mainHandler = Handler(Looper.getMainLooper())
         private var maintenanceTimeout: Runnable? = null
+        /** Heure limite de la maintenance (horloge murale, epoch ms), verifiee a l'allumage de l'ecran. */
+        @Volatile
+        private var maintenanceDeadlineMs = 0L
+        private var wakeReceiver: BroadcastReceiver? = null
         private var powerMenuRestore: Runnable? = null
 
         /** Fenetre d'installation des mises a jour systeme : 02:00 a 05:00 (minutes depuis minuit). */
@@ -662,6 +944,18 @@ class DevicePolicyKiosk(context: Context) : KioskController {
         /** Partage entre les instances (AppGraph et PolicyComplianceActivity en creent chacune une). */
         @Volatile
         private var maintenanceActive = false
+
+        /** Mode inscription Signal ouvert par ce processus (la fenetre persistee est dans SignalSetupWindow). */
+        @Volatile
+        private var signalSetupActive = false
+
+        /** Ecouteur des notifications de Signal (module call/), autorise une fois par un parent. */
+        private const val NOTIFICATION_LISTENER_CLASS = "fr.tablette.appels.call.SignalNotificationListener"
+
+        // Journal d'administration (lu par les parents).
+        private const val SETUP_START_ACTION = "mode inscription Signal ouvert"
+        private const val SETUP_END_ACTION = "mode inscription Signal fermé"
+        private const val SETUP_REFUSED_ACTION = "mode inscription Signal impossible"
 
         private val USER_RESTRICTIONS = listOf(
             UserManager.DISALLOW_FACTORY_RESET,
@@ -691,11 +985,32 @@ class DevicePolicyKiosk(context: Context) : KioskController {
             //   administrateur ; pour l'instant le Wi-Fi doit rester configurable.
         )
 
+        /**
+         * Notre appli : carnet d'adresses (contacts approuves ecrits pour que Signal les trouve),
+         * lancement d'un appel Signal (CALL_PHONE), notifications, etat du telephone, refus des
+         * appels telephoniques (ANSWER_PHONE_CALLS).
+         * Plus de CAMERA ni de RECORD_AUDIO : ils sont refuses a notre appli comme aux autres.
+         */
         private val OWN_PERMISSIONS = listOf(
-            Manifest.permission.CAMERA,
-            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.WRITE_CONTACTS,
+            Manifest.permission.CALL_PHONE,
             Manifest.permission.POST_NOTIFICATIONS,
             Manifest.permission.READ_PHONE_STATE,
+            // Refus des appels telephoniques des contacts approuves (kiosk/SimCallBlocker) : le role de
+            // filtrage n'est pas consulte pour les numeros du carnet d'adresses.
+            Manifest.permission.ANSWER_PHONE_CALLS,
+        )
+
+        /** Accordees a Signal sans dialogue, si sa version les demande. */
+        private val SIGNAL_PERMISSIONS = listOf(
+            Manifest.permission.CAMERA,
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.WRITE_CONTACTS,
+            Manifest.permission.POST_NOTIFICATIONS,
+            Manifest.permission.READ_PHONE_STATE,
+            Manifest.permission.BLUETOOTH_CONNECT,
         )
 
         private val SENSOR_PERMISSIONS = arrayOf(
@@ -703,8 +1018,9 @@ class DevicePolicyKiosk(context: Context) : KioskController {
             Manifest.permission.RECORD_AUDIO,
         )
 
-        /** Jamais masques : systeme, permissions, installateur, services Google, voix de secours. */
+        /** Jamais masques : Signal, systeme, permissions, installateur, services Google, voix de secours. */
         private val NEVER_HIDE = setOf(
+            SIGNAL_PACKAGE,
             "android",
             "com.android.systemui",
             "com.android.permissioncontroller",

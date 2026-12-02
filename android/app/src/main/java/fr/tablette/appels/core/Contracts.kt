@@ -182,8 +182,11 @@ data class SignalStatus(
     /** Derniere erreur lisible (francais), ou null. */
     val lastError: String? = null,
 ) {
-    /** La tablette peut appeler et etre appelee. */
-    val ready: Boolean get() = installed && notificationAccess && canPlaceCalls
+    /**
+     * La tablette peut appeler et etre appelee. Sans retour possible au premier plan, l'enfant
+     * resterait coince dans Signal apres l'appel : la tablette n'est pas prete.
+     */
+    val ready: Boolean get() = installed && notificationAccess && canPlaceCalls && canReturnToForeground
 }
 
 sealed interface CallUiState {

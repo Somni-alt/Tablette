@@ -2,6 +2,7 @@ package fr.tablette.appels.ui
 
 import android.app.Activity
 import android.content.Intent
+import android.net.Uri
 import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -30,7 +31,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -58,8 +58,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -70,7 +68,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import fr.tablette.appels.BuildConfig
 import fr.tablette.appels.admin.BatteryOptimization
 import fr.tablette.appels.admin.DevicePolicyKiosk
-import fr.tablette.appels.call.LinphoneEngine
 import fr.tablette.appels.core.AdminLogEntry
 import fr.tablette.appels.core.AdminSlot
 import fr.tablette.appels.core.AppGraph
@@ -80,10 +77,9 @@ import fr.tablette.appels.core.CallOutcome
 import fr.tablette.appels.core.CallUiState
 import fr.tablette.appels.core.Contact
 import fr.tablette.appels.core.DailyWindow
-import fr.tablette.appels.core.RegistrationState
-import fr.tablette.appels.core.SipAccountConfig
-import fr.tablette.appels.core.SipAddresses
+import fr.tablette.appels.core.PhoneNumbers
 import fr.tablette.appels.core.Settings
+import fr.tablette.appels.core.SignalStatus
 import fr.tablette.appels.core.TextMode
 import fr.tablette.appels.storage.Pbkdf2PinManager
 import kotlinx.coroutines.Dispatchers
@@ -100,27 +96,28 @@ import android.provider.Settings as AndroidSettings
 /*
  * Admin mode (adults only, French text is fine here).
  * Every change is written to the append-only admin log with the parent's slot as actor.
- * Secrets (PIN, SIP password) are never logged.
+ * Secrets (PIN) are never logged. Nothing here goes to logcat with a phone number.
  *
  * Governance (securite 3.10, see Governance.kt): once both parents have a code, any change that
- * widens access (new contact or device, right switched on, new ZRTP verification, wider hours or
- * limits) also needs the OTHER parent's code. Removing or restricting needs one code only.
+ * widens access (new contact, new number or name, right switched on, wider hours or limits) also
+ * needs the OTHER parent's code. Removing or restricting needs one code only.
  * TODO: the "host code plus a 24-72 h delay with a banner" alternative is not built.
  */
 
 private const val TAG = "Tablette/Admin"
-private const val DEFAULT_SIP_DOMAIN = "sip.linphone.org"
 private const val REQUEST_CALL_SCREENING = 4201
 
+/** Our notification listener, as named in the adb command and in the manifest. */
+private const val LISTENER_CLASS = "fr.tablette.appels.call.SignalNotificationListener"
+
 private enum class AdminSection(val title: String, val hint: String) {
-    SIP("Compte SIP", "Compte sip.linphone.org de la tablette"),
+    SIGNAL("Signal", "Inscription, autorisations, contacts trouvés"),
     CONTACTS("Contacts", "Ajouter, modifier ou retirer"),
-    VERIFY("Vérifier un contact", "Code ZRTP en face à face"),
     HOURS("Horaires et limites", "Heures d'appel, durée, tentatives"),
     PAUSE("Pause", "Couper les appels un moment"),
     TEXT_MODE("Affichage des mots", "Majuscules, minuscules ou aucun"),
     PINS("Codes parents", "Changer mon code, code du parent B"),
-    STATUS("État de la tablette", "Verrous, connexion, batterie"),
+    STATUS("État de la tablette", "Verrous, batterie, contrôles"),
     LOGS("Journaux", "Appels et administration"),
     MAINTENANCE("Maintenance", "Wi-Fi, Réglages, confidentialité"),
     POWER("Éteindre la tablette", "Menu marche/arrêt pendant 2 minutes"),
@@ -136,8 +133,6 @@ private typealias RequireApproval = (reason: String, action: () -> Unit) -> Unit
 private fun otherParentMustApprove(slot: AdminSlot): Boolean =
     (AppGraph.pins as? Pbkdf2PinManager)?.hasPin(Governance.otherSlot(slot)) ?: false
 
-private fun linphoneEngine(): LinphoneEngine? = AppGraph.callEngine as? LinphoneEngine
-
 @Composable
 fun AdminRoot(slot: AdminSlot, activity: Activity, onExit: () -> Unit) {
     val actor = slot.name
@@ -149,9 +144,6 @@ fun AdminRoot(slot: AdminSlot, activity: Activity, onExit: () -> Unit) {
     }
 
     val quit = {
-        if (AppGraph.callEngine.state.value.isActiveCall()) {
-            runCatching { AppGraph.callEngine.hangUp() }
-        }
         adminLog(actor, "admin_exit")
         onExit()
     }
@@ -198,9 +190,8 @@ fun AdminRoot(slot: AdminSlot, activity: Activity, onExit: () -> Unit) {
         Box(Modifier.weight(1f).fillMaxWidth().padding(24.dp)) {
             when (section) {
                 null -> AdminMenu(onOpen = { section = it })
-                AdminSection.SIP -> SipAccountSection(actor)
+                AdminSection.SIGNAL -> SignalSection(activity, actor)
                 AdminSection.CONTACTS -> ContactsSection(actor, requireApproval)
-                AdminSection.VERIFY -> VerifySection(actor, requireApproval)
                 AdminSection.HOURS -> HoursSection(actor, requireApproval)
                 AdminSection.PAUSE -> PauseSection(actor)
                 AdminSection.TEXT_MODE -> TextModeSection(actor)
@@ -288,6 +279,9 @@ private fun OtherParentApproval(actorSlot: AdminSlot, pending: PendingApproval, 
 
 @Composable
 private fun AdminMenu(onOpen: (AdminSection) -> Unit) {
+    val signal by AppGraph.callEngine.signal.collectAsStateWithLifecycle()
+    val contacts by AppGraph.contacts.contacts.collectAsStateWithLifecycle()
+    val signalAttention = signalChecklist(signal, contacts).any { !it.ok }
     LazyVerticalGrid(
         columns = GridCells.Adaptive(minSize = 260.dp),
         horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -298,7 +292,11 @@ private fun AdminMenu(onOpen: (AdminSection) -> Unit) {
             Card(onClick = { onOpen(s) }, modifier = Modifier.fillMaxWidth().height(110.dp)) {
                 Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.Center) {
                     Text(s.title, style = MaterialTheme.typography.titleLarge)
-                    Text(s.hint, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (s == AdminSection.SIGNAL && signalAttention) {
+                        Text("À régler : voir la liste", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                    } else {
+                        Text(s.hint, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
         }
@@ -306,66 +304,202 @@ private fun AdminMenu(onOpen: (AdminSection) -> Unit) {
 }
 
 // ---------------------------------------------------------------------------
-// Compte SIP
+// Signal
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun SipAccountSection(actor: String) {
-    val registration by AppGraph.callEngine.registration.collectAsStateWithLifecycle()
-    var existing by remember { mutableStateOf(runCatching { AppGraph.sipAccount.load() }.getOrNull()) }
-    var username by remember { mutableStateOf(existing?.username.orEmpty()) }
-    var password by remember { mutableStateOf("") }
-    var domain by remember { mutableStateOf(existing?.domain ?: DEFAULT_SIP_DOMAIN) }
+private fun SignalSection(activity: Activity, actor: String) {
+    val status by AppGraph.callEngine.signal.collectAsStateWithLifecycle()
+    val contacts by AppGraph.contacts.contacts.collectAsStateWithLifecycle()
     var message by remember { mutableStateOf<String?>(null) }
+    var askSetup by remember { mutableStateOf(false) }
+    val pkg = BuildConfig.APPLICATION_ID
+    val checks = signalChecklist(status, contacts)
+
+    LaunchedEffect(Unit) { refreshSignalStatus() }
+
+    if (askSetup) {
+        AlertDialog(
+            onDismissRequest = { askSetup = false },
+            title = { Text("Inscrire ou régler Signal ?") },
+            text = {
+                Text(
+                    "La tablette sort du mode verrouillé pendant 15 minutes au plus. Les SMS et les appels " +
+                        "téléphoniques entrants sont autorisés pour recevoir le code de Signal, puis Signal " +
+                        "s'ouvre. Touchez le bouton Accueil pour revenir ici : la tablette se reverrouille. " +
+                        "Ne laissez pas la tablette sans surveillance pendant ce temps.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    askSetup = false
+                    adminLog(actor, "signal_setup_enter")
+                    runCatching { AppGraph.kiosk.enterSignalSetup(activity) }
+                        .onFailure { Log.e(TAG, "enterSignalSetup failed", it) }
+                }) { Text("Ouvrir Signal") }
+            },
+            dismissButton = { TextButton(onClick = { askSetup = false }) { Text("Annuler") } },
+        )
+    }
 
     SectionColumn {
-        StatusLine("Connexion", registrationLabel(registration), registration == RegistrationState.OK)
-        Text("Compte de la tablette : identifiant aléatoire et mot de passe aléatoire de plus de 20 caractères.")
-        AdminTextField("Identifiant", username, { username = it.trim() })
-        AdminTextField(
-            label = "Mot de passe",
-            value = password,
-            onValueChange = { password = it },
-            password = true,
-            placeholder = if (existing != null) "Laisser vide pour garder le mot de passe actuel" else null,
+        StatusLine(
+            "Tablette prête pour les appels",
+            if (status.ready) "oui" else "non : l'enfant voit l'écran « pas prête »",
+            status.ready,
         )
-        AdminTextField("Domaine", domain, { domain = it.trim() })
+        HorizontalDivider()
+        checks.forEach { StatusLine(it.label, it.value, it.ok) }
+        status.lastError?.let { Text("Dernière erreur : $it", color = MaterialTheme.colorScheme.error) }
+        if (checks.any { it.label.startsWith(VIDEO_ROW_PREFIX) && !it.ok }) {
+            NoteCard(
+                "Ligne vidéo introuvable : le contact doit avoir Signal avec ce numéro. Touchez « Synchroniser " +
+                    "les contacts », puis « Inscrire ou régler Signal » : dans Signal, ouvrez « Nouveau message » " +
+                    "et tirez la liste vers le bas pour actualiser les contacts.",
+            )
+        }
+
+        Text("Actions", style = MaterialTheme.typography.titleMedium)
         Button(onClick = {
-            val u = username.trim()
-            val d = domain.trim().lowercase(Locale.ROOT)
-            val pwd = password.ifEmpty { existing?.password.orEmpty() }
-            message = when {
-                u.isEmpty() || d.isEmpty() -> "Identifiant et domaine obligatoires."
-                SipAddresses.normalize("sip:$u@$d") == null -> "Identifiant ou domaine invalide."
-                pwd.isEmpty() -> "Mot de passe obligatoire."
-                else -> {
-                    val config = SipAccountConfig(username = u, password = pwd, domain = d)
-                    val saved = runCatching { AppGraph.sipAccount.save(config) }
-                        .onFailure { Log.e(TAG, "Cannot save SIP account", it) }
-                        .isSuccess
-                    if (!saved) {
-                        "Échec de l'enregistrement."
-                    } else {
-                        existing = config
-                        password = ""
-                        adminLog(actor, "sip_account_saved", "identifiant=$u domaine=$d")
-                        restartEngine()
-                        "Enregistré. Reconnexion en cours…"
-                    }
-                }
+            if (!status.installed) {
+                message = "Signal n'est pas installé : installez d'abord l'APK officiel de signal.org par câble (voir plus bas)."
+                adminLog(actor, "signal_setup_refused", "Signal absent")
+            } else {
+                askSetup = true
             }
-        }) { Text("Enregistrer et reconnecter") }
+        }) { Text("Inscrire ou régler Signal") }
+        OutlinedButton(onClick = {
+            adminLog(actor, "notification_access_settings")
+            openSettingsScreen(activity, Intent(AndroidSettings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        }) { Text("Autoriser les notifications") }
+        OutlinedButton(onClick = {
+            adminLog(actor, "overlay_settings")
+            openSettingsScreen(
+                activity,
+                Intent(AndroidSettings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$pkg")),
+            )
+        }) { Text("Autoriser le retour au premier plan") }
+        OutlinedButton(onClick = {
+            val ok = syncContactsWithSignal()
+            adminLog(actor, "contacts_synced", if (ok) "" else "échec")
+            message = if (ok) "Contacts écrits dans le carnet d'adresses de la tablette." else "Échec de la synchronisation : voir l'état ci-dessus."
+        }) { Text("Synchroniser les contacts") }
+        OutlinedButton(onClick = { refreshSignalStatus() }) { Text("Actualiser") }
         message?.let { Text(it, fontWeight = FontWeight.SemiBold) }
+
+        HorizontalDivider()
+        Text("Par câble USB (ADB), depuis un ordinateur", style = MaterialTheme.typography.titleMedium)
+        Text("Les mêmes autorisations, sans passer par les Réglages :")
+        CommandLine("adb shell cmd notification allow_listener $pkg/$LISTENER_CLASS")
+        CommandLine("adb shell appops set $pkg SYSTEM_ALERT_WINDOW allow")
+        Text("Facultatif (détecte Signal resté au premier plan hors d'un appel) :")
+        CommandLine("adb shell appops set $pkg GET_USAGE_STATS allow")
+        Text("Si la permission d'appel manque (normalement donnée par le gestionnaire de l'appareil) :")
+        CommandLine("adb shell pm grant $pkg android.permission.CALL_PHONE")
+        Text("Première installation de Signal (APK officiel téléchargé sur signal.org/android/apk, empreinte vérifiée) :")
+        CommandLine("adb install Signal-Android-website-prod-universal-release-<version>.apk")
+
+        HorizontalDivider()
+        Text("Réglages à faire à la main dans Signal", style = MaterialTheme.typography.titleMedium)
+        Text("Dans « Inscrire ou régler Signal », menu Paramètres de Signal :")
+        SIGNAL_PRIVACY_CHECKLIST.forEach { Text("• $it", fontSize = 17.sp) }
+        NoteCard(
+            "Une version de Signal expire au bout de 90 jours au plus. La tablette met Signal à jour toute " +
+                "seule chaque jour (version officielle, signature vérifiée). La ligne « Âge de la version » " +
+                "passe en rouge après $SIGNAL_BUILD_WARN_DAYS jours : vérifiez alors la connexion et le journal.",
+        )
     }
 }
 
-private fun restartEngine() {
-    try {
-        AppGraph.callEngine.stop()
-        AppGraph.callEngine.start()
-    } catch (e: Exception) {
-        Log.e(TAG, "Engine restart failed", e)
+/** Signal settings applied by hand by a parent (no API for them). */
+internal val SIGNAL_PRIVACY_CHECKLIST = listOf(
+    "Confidentialité > Numéro de téléphone > Qui peut voir mon numéro : Personne",
+    "Confidentialité > Numéro de téléphone > Qui peut me trouver par mon numéro : Personne",
+    "Pas de nom d'utilisateur",
+    "Stories désactivées",
+    "Code PIN Signal et verrouillage de l'inscription activés",
+    "Rappels du code PIN désactivés",
+    "Notifications des messages désactivées dans Signal (notifications des appels activées)",
+    "Notifications > Afficher : « Nom seulement » (jamais « Ni nom ni message » : tous les appels seraient refusés)",
+    "Notifications de Signal jamais bloquées dans les Réglages d'Android (ni l'appli, ni les canaux d'appel)",
+    "Réglages > Applications > Signal > Batterie : « Non restreinte »",
+    "Confidentialité > Avancé > Toujours relayer les appels : activé",
+    "Messages éphémères par défaut : 1 jour",
+    "Appareils reliés : aucun",
+    "Sauvegardes des discussions désactivées",
+    "Ne jamais ajouter la tablette à un groupe",
+)
+
+internal const val SIGNAL_BUILD_WARN_DAYS = 60
+internal const val SIGNAL_BUILD_MAX_DAYS = 90
+private const val VIDEO_ROW_PREFIX = "Ligne vidéo Signal"
+
+/** One line of the Signal checklist. */
+internal data class CheckItem(val label: String, val value: String, val ok: Boolean)
+
+/** Signal checklist shown to the parents, built from the call engine's status (pure, tested). */
+internal fun signalChecklist(status: SignalStatus, contacts: List<Contact>): List<CheckItem> = buildList {
+    add(
+        CheckItem(
+            "Signal installé",
+            if (status.installed) "oui, version ${status.versionName ?: "inconnue"}" else "non",
+            status.installed,
+        ),
+    )
+    if (status.installed) {
+        val age = status.buildAgeDays
+        add(CheckItem("Âge de la version", buildAgeLabel(age), age != null && age <= SIGNAL_BUILD_WARN_DAYS))
     }
+    add(CheckItem("Accès aux notifications (appels entrants)", yesNo(status.notificationAccess), status.notificationAccess))
+    add(
+        CheckItem(
+            "Retour au premier plan après un appel",
+            yesNo(status.canReturnToForeground),
+            status.canReturnToForeground,
+        ),
+    )
+    add(CheckItem("Permission d'appel (appels sortants)", yesNo(status.canPlaceCalls), status.canPlaceCalls))
+    contacts.sortedBy { it.position }.forEach { c ->
+        val found = status.videoCallRowFound[c.id] == true
+        add(CheckItem("$VIDEO_ROW_PREFIX : ${c.displayName}", if (found) "trouvée" else "introuvable", found))
+    }
+}
+
+internal fun buildAgeLabel(days: Int?): String = when {
+    days == null -> "inconnu"
+    days >= SIGNAL_BUILD_MAX_DAYS -> "$days jours : version expirée, mise à jour urgente"
+    days > SIGNAL_BUILD_WARN_DAYS -> "$days jours : mise à jour nécessaire"
+    days <= 1 -> "$days jour"
+    else -> "$days jours"
+}
+
+private fun yesNo(value: Boolean) = if (value) "oui" else "non"
+
+private fun refreshSignalStatus() {
+    runCatching { AppGraph.callEngine.refreshStatus() }.onFailure { Log.e(TAG, "refreshStatus failed", it) }
+}
+
+/** Writes the approved contacts to the local address book (so that Signal finds them), then refreshes. */
+private fun syncContactsWithSignal(): Boolean {
+    val ok = runCatching { AppGraph.callEngine.syncContacts() }
+        .onFailure { Log.e(TAG, "syncContacts failed", it) }
+        .isSuccess
+    refreshSignalStatus()
+    return ok
+}
+
+/** A command to type on a computer: monospace, on its own line. */
+@Composable
+private fun CommandLine(command: String) {
+    Text(
+        command,
+        fontFamily = FontFamily.Monospace,
+        fontSize = 15.sp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0xFFECEFF1))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -383,6 +517,7 @@ private fun ContactsSection(actor: String, requireApproval: RequireApproval) {
         ContactEditor(
             initial = current,
             isNew = contacts.none { it.id == current.id },
+            contacts = contacts,
             actor = actor,
             requireApproval = requireApproval,
             onDone = { editing = null },
@@ -398,10 +533,14 @@ private fun ContactsSection(actor: String, requireApproval: RequireApproval) {
                             id = UUID.randomUUID().toString(),
                             displayName = "",
                             label = "",
-                            sipAddress = "",
+                            phoneNumber = "",
                             position = contacts.size,
                         )
                     }) { Text("Ajouter un contact") }
+                    NoteCard(
+                        "Chaque contact utilise l'application Signal sur son téléphone, avec ce numéro. " +
+                            "La tablette l'écrit dans son carnet d'adresses pour que Signal le reconnaisse.",
+                    )
                     NoteCard(
                         "À faire : les photos et les annonces vocales enregistrées ne sont pas encore " +
                             "disponibles dans ce prototype. La tablette affiche une initiale en couleur " +
@@ -428,8 +567,9 @@ private fun ContactsSection(actor: String, requireApproval: RequireApproval) {
             title = { Text("Retirer ${c.displayName} ?") },
             text = {
                 Text(
-                    "Ce contact ne pourra plus appeler la tablette ni être appelé. Si son téléphone a été " +
-                        "perdu ou volé, utilisez aussi « Oublier tous les appareils vérifiés » (Vérifier un contact).",
+                    "Ce contact ne pourra plus appeler la tablette ni être appelé, et il est retiré du carnet " +
+                        "d'adresses de la tablette. Téléphone d'un contact perdu ou volé : retirez-le (ou coupez " +
+                        "« Ce contact peut appeler l'enfant ») jusqu'à ce qu'il ait retrouvé son compte Signal.",
                 )
             },
             confirmButton = {
@@ -437,9 +577,10 @@ private fun ContactsSection(actor: String, requireApproval: RequireApproval) {
                     val removed = runCatching { AppGraph.contacts.remove(c.id) }
                         .onFailure { Log.e(TAG, "Cannot remove contact", it) }
                         .isSuccess
-                    // L'adresse quitte la liste blanche : si elle revient, tous les appareils seront oublies.
-                    if (removed) runCatching { linphoneEngine()?.retireAddress(c.sipAddress) }
-                    adminLog(actor, "contact_removed", contactDetails(c))
+                    if (removed) {
+                        adminLog(actor, "contact_removed", contactDetails(c))
+                        syncContactsWithSignal()
+                    }
                     toRemove = null
                 }) { Text("Retirer") }
             },
@@ -458,9 +599,8 @@ private fun ContactRow(c: Contact, onEdit: () -> Unit, onRemove: () -> Unit) {
         ) {
             Column(Modifier.weight(1f)) {
                 Text("${c.label} · ${c.displayName}", style = MaterialTheme.typography.titleMedium)
-                Text(c.sipAddress, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(formatPhoneForDisplay(c.phoneNumber), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(rightsLabel(c) + " · position ${c.position + 1}")
-                Text(if (c.zrtpVerifiedOnce) "Appareil vérifié en personne" else "Appareil pas encore vérifié")
             }
             OutlinedButton(onClick = onEdit) { Text("Modifier") }
             OutlinedButton(onClick = onRemove) { Text("Retirer") }
@@ -472,60 +612,30 @@ private fun ContactRow(c: Contact, onEdit: () -> Unit, onRemove: () -> Unit) {
 private fun ContactEditor(
     initial: Contact,
     isNew: Boolean,
+    contacts: List<Contact>,
     actor: String,
     requireApproval: RequireApproval,
     onDone: () -> Unit,
 ) {
     var displayName by remember(initial.id) { mutableStateOf(initial.displayName) }
     var label by remember(initial.id) { mutableStateOf(initial.label) }
-    var sip by remember(initial.id) { mutableStateOf(initial.sipAddress) }
+    var phone by remember(initial.id) { mutableStateOf(initial.phoneNumber) }
     var childCanCall by remember(initial.id) { mutableStateOf(initial.childCanCall) }
     var canCallChild by remember(initial.id) { mutableStateOf(initial.canCallChild) }
     var position by remember(initial.id) { mutableIntStateOf(initial.position) }
     var problem by remember(initial.id) { mutableStateOf<String?>(null) }
-    var askForget by remember(initial.id) { mutableStateOf<Contact?>(null) }
 
-    /** Saves [updated]; [forget] first forgets every verified device (address already used before). */
-    val save: (Contact, Boolean) -> Unit = { updated, forget ->
-        val engine = linphoneEngine()
-        var forgotten = true
-        if (forget && engine != null) {
-            forgotten = runCatching { engine.forgetVerifiedDevices() }.getOrDefault(false)
-            adminLog(actor, "appareils_verifies_oublies", "adresse déjà utilisée : ${updated.sipAddress} (cache effacé : $forgotten)")
-        }
+    val save: (Contact) -> Unit = { updated ->
         val ok = runCatching { AppGraph.contacts.upsert(updated) }
             .onFailure { Log.e(TAG, "Cannot save contact", it) }
             .isSuccess
         if (ok) {
-            if (!isNew && updated.sipAddress != initial.sipAddress) {
-                runCatching { engine?.retireAddress(initial.sipAddress) }
-            }
             adminLog(actor, if (isNew) "contact_added" else "contact_updated", contactDetails(updated))
-            if (forgotten) onDone() else problem = "Enregistré, mais le cache ZRTP n'a pas pu être effacé : voir le journal."
+            syncContactsWithSignal()
+            onDone()
         } else {
             problem = "Échec de l'enregistrement."
         }
-    }
-
-    askForget?.let { pendingContact ->
-        AlertDialog(
-            onDismissRequest = { askForget = null },
-            title = { Text("Adresse déjà utilisée") },
-            text = {
-                Text(
-                    "Cette adresse a déjà été utilisée sur cette tablette : un ancien téléphone pourrait encore " +
-                        "être reconnu. Tous les appareils vérifiés vont être oubliés : chaque contact devra être " +
-                        "revérifié en personne avant de pouvoir appeler.",
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    askForget = null
-                    save(pendingContact, true)
-                }) { Text("Oublier et enregistrer") }
-            },
-            dismissButton = { TextButton(onClick = { askForget = null }) { Text("Annuler") } },
-        )
     }
 
     SectionColumn {
@@ -533,13 +643,17 @@ private fun ContactEditor(
             if (isNew) "Nouveau contact" else "Modifier ${initial.displayName}",
             style = MaterialTheme.typography.titleLarge,
         )
-        AdminTextField("Prénom pour la voix (ex. Papa)", displayName, { displayName = it })
-        AdminTextField("Mot affiché (ex. PAPA ; vide = prénom en majuscules)", label, { label = it })
         AdminTextField(
-            label = "Adresse SIP complète (ex. sip:prenom123@sip.linphone.org)",
-            value = sip,
-            onValueChange = { sip = it.trim() },
-            keyboardType = KeyboardType.Email,
+            "Nom dans le carnet d'adresses, affiché par Signal et dit par la voix (ex. Papa)",
+            displayName,
+            { displayName = it },
+        )
+        AdminTextField("Mot affiché (ex. PAPA ; vide = nom en majuscules)", label, { label = it })
+        AdminTextField(
+            label = "Numéro de téléphone du contact (ex. 06 12 34 56 78 ou +33 6 12 34 56 78)",
+            value = phone,
+            onValueChange = { phone = it },
+            keyboardType = KeyboardType.Phone,
         )
         SwitchRow("L'enfant peut appeler ce contact", childCanCall) { childCanCall = it }
         SwitchRow("Ce contact peut appeler l'enfant", canCallChild) { canCallChild = it }
@@ -553,39 +667,29 @@ private fun ContactEditor(
         problem?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
             Button(onClick = {
-                val name = displayName.trim()
-                val normalized = SipAddresses.normalize(withSipScheme(sip))
-                val duplicate = normalized
-                    ?.let { runCatching { AppGraph.contacts.findBySip(it) }.getOrNull() }
-                    ?.takeIf { it.id != initial.id }
-                problem = when {
-                    name.isEmpty() -> "Le prénom est obligatoire."
-                    normalized == null -> "Adresse SIP invalide. Exemple : sip:prenom123@sip.linphone.org"
-                    duplicate != null -> "Cette adresse est déjà utilisée par ${duplicate.displayName}."
-                    else -> null
-                }
+                val name = displayName.trim().replace(Regex("\\s+"), " ")
+                val normalized = PhoneNumbers.normalize(phone)
+                // Doublons : liste affichee et depot (meme regle que findByDisplayName / findByPhone).
+                val repoNameOwner = runCatching { AppGraph.contacts.findByDisplayName(name) }.getOrNull()
+                val repoPhoneOwner = normalized?.let { runCatching { AppGraph.contacts.findByPhone(it) }.getOrNull() }
+                val known = (contacts + listOfNotNull(repoNameOwner, repoPhoneOwner)).distinctBy { it.id }
+                problem = contactFormProblem(initial.id, name, normalized, known)
                 if (problem == null && normalized != null) {
-                    val addressChanged = isNew || normalized != initial.sipAddress
                     val updated = initial.copy(
                         displayName = name,
                         label = label.trim().ifEmpty { name.uppercase(Locale.FRANCE) },
-                        sipAddress = normalized,
+                        phoneNumber = normalized,
                         childCanCall = childCanCall,
                         canCallChild = canCallChild,
                         position = position,
-                        // Nouvelle adresse = nouvel appareil a verifier en personne.
-                        zrtpVerifiedOnce = if (addressChanged) false else initial.zrtpVerifiedOnce,
                     )
-                    // Adresse deja connue du cache ZRTP (ou retiree avant) : un ancien appareil pourrait
-                    // encore etre reconnu, il faut tout oublier avant de lui refaire confiance.
-                    val mustForget = addressChanged &&
-                        runCatching { linphoneEngine()?.mustForgetBeforeTrusting(normalized) }.getOrDefault(true) == true
-                    val proceed: () -> Unit = { if (mustForget) askForget = updated else save(updated, false) }
                     val widening = Governance.isWideningContactChange(if (isNew) null else initial, updated)
                     if (widening) {
-                        requireApproval(if (isNew) "nouveau contact ${updated.displayName}" else "modification de ${updated.displayName}", proceed)
+                        requireApproval(
+                            if (isNew) "nouveau contact ${updated.displayName}" else "modification de ${updated.displayName}",
+                        ) { save(updated) }
                     } else {
-                        proceed()
+                        save(updated)
                     }
                 }
             }) { Text("Enregistrer") }
@@ -594,14 +698,37 @@ private fun ContactEditor(
     }
 }
 
-private fun withSipScheme(raw: String): String {
-    val t = raw.trim()
-    val hasScheme = t.startsWith("sip:", ignoreCase = true) || t.startsWith("sips:", ignoreCase = true)
-    return if (hasScheme || t.contains('<')) t else "sip:$t"
+internal const val MAX_DISPLAY_NAME_LENGTH = 40
+
+/**
+ * Checks the contact form (pure, tested). [phoneNumber] is already normalized (null = invalid).
+ * Returns a French message for the parent, or null when the contact can be saved.
+ */
+internal fun contactFormProblem(id: String, displayName: String, phoneNumber: String?, contacts: List<Contact>): String? {
+    val others = contacts.filter { it.id != id }
+    val sameName = others.firstOrNull { sameDisplayName(it.displayName, displayName) }
+    val samePhone = phoneNumber?.let { p -> others.firstOrNull { it.phoneNumber == p } }
+    return when {
+        displayName.isBlank() -> "Le nom est obligatoire."
+        displayName.trim().length > MAX_DISPLAY_NAME_LENGTH ->
+            "Nom trop long ($MAX_DISPLAY_NAME_LENGTH caractères au plus)."
+        sameName != null ->
+            "Ce nom est déjà celui d'un autre contact : Signal ne pourrait pas les distinguer."
+        phoneNumber == null -> "Numéro invalide. Exemple : 06 12 34 56 78 ou +33 6 12 34 56 78"
+        samePhone != null -> "Ce numéro est déjà celui de ${samePhone.displayName}."
+        else -> null
+    }
+}
+
+/** "+33612345678" -> "+33 6 12 34 56 78" for French mobile and landline numbers; others unchanged. */
+internal fun formatPhoneForDisplay(e164: String): String {
+    if (!e164.startsWith("+33") || e164.length != 12) return e164
+    val national = e164.drop(3)
+    return "+33 " + national[0] + " " + national.drop(1).chunked(2).joinToString(" ")
 }
 
 private fun contactDetails(c: Contact): String =
-    "nom=${c.displayName} mot=${c.label} adresse=${c.sipAddress} " +
+    "nom=${c.displayName} mot=${c.label} numéro=${formatPhoneForDisplay(c.phoneNumber)} " +
         "enfant_appelle=${c.childCanCall} appelle_enfant=${c.canCallChild} position=${c.position + 1}"
 
 private fun rightsLabel(c: Contact): String =
@@ -609,195 +736,6 @@ private fun rightsLabel(c: Contact): String =
         if (c.childCanCall) "l'enfant peut l'appeler" else null,
         if (c.canCallChild) "peut appeler l'enfant" else null,
     ).joinToString(" · ").ifEmpty { "aucun droit d'appel" }
-
-// ---------------------------------------------------------------------------
-// Verification ZRTP en face a face
-// ---------------------------------------------------------------------------
-
-@Composable
-private fun VerifySection(actor: String, requireApproval: RequireApproval) {
-    val contacts by AppGraph.contacts.contacts.collectAsStateWithLifecycle()
-    val state by AppGraph.callEngine.state.collectAsStateWithLifecycle()
-    var target by remember { mutableStateOf<Contact?>(null) }
-    var result by remember { mutableStateOf<String?>(null) }
-    var askForgetAll by remember { mutableStateOf(false) }
-    // Repli manuel vers le code complet, si le choix en deux moities pose probleme sur l'appareil.
-    var forceFullCode by remember { mutableStateOf(false) }
-    // Code complet (ancien affichage) et code en deux moities (applis Linphone actuelles).
-    val token by produceState<String?>(initialValue = null) {
-        while (true) {
-            value = runCatching { AppGraph.callEngine.currentAuthToken() }.getOrNull()
-            delay(500)
-        }
-    }
-    val split by produceState<LinphoneEngine.SplitSas?>(initialValue = null) {
-        while (true) {
-            value = runCatching { linphoneEngine()?.splitAuthTokens() }.getOrNull()
-            delay(500)
-        }
-    }
-    val s = state
-    val active = s.isActiveCall()
-    val callContact = s.contactOrNull() ?: target
-
-    /** Reads back what the engine decided (it refuses a mark when ZRTP is not established). */
-    val report = { c: Contact? ->
-        val verified = c?.let { runCatching { AppGraph.contacts.findById(it.id) }.getOrNull()?.zrtpVerifiedOnce } == true
-        adminLog(actor, if (verified) "zrtp_verified" else "zrtp_rejected", c?.let { contactDetails(it) }.orEmpty())
-        result = if (verified) {
-            "Appareil de ${c?.displayName ?: "ce contact"} marqué comme vérifié."
-        } else {
-            "Appareil non reconnu : l'appel est coupé. Recommencez la vérification si besoin."
-        }
-    }
-    // Les appels du moteur ci-dessous s'executent tout de suite (fil principal) : le contact est a jour.
-    val mark = { verified: Boolean ->
-        runCatching { AppGraph.callEngine.markCurrentCallVerified(verified) }
-            .onFailure { Log.e(TAG, "markCurrentCallVerified failed", it) }
-        if (!verified) runCatching { AppGraph.callEngine.hangUp() }
-        report(callContact)
-    }
-    val pick = { choice: String? ->
-        runCatching { linphoneEngine()?.selectRemoteAuthToken(choice) }
-            .onFailure { Log.e(TAG, "selectRemoteAuthToken failed", it) }
-        report(callContact)
-    }
-
-    if (askForgetAll) {
-        AlertDialog(
-            onDismissRequest = { askForgetAll = false },
-            title = { Text("Oublier tous les appareils vérifiés ?") },
-            text = {
-                Text(
-                    "À faire si le téléphone d'un contact a été perdu ou volé, ou s'il change de téléphone. " +
-                        "Plus aucun contact ne pourra appeler tant qu'il n'aura pas été revérifié en personne.",
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    askForgetAll = false
-                    val ok = runCatching { linphoneEngine()?.forgetVerifiedDevices() }.getOrNull() == true
-                    adminLog(actor, "appareils_verifies_oublies", "demande du parent (cache effacé : $ok)")
-                    result = if (ok) {
-                        "Tous les appareils ont été oubliés. Revérifiez chaque contact en personne."
-                    } else {
-                        "Échec : le cache ZRTP n'a pas pu être effacé. Les contacts sont marqués non vérifiés."
-                    }
-                }) { Text("Tout oublier") }
-            },
-            dismissButton = { TextButton(onClick = { askForgetAll = false }) { Text("Annuler") } },
-        )
-    }
-
-    SectionColumn {
-        Text(
-            "Les deux personnes doivent être face à face : le contact est à côté de vous avec son téléphone.",
-            fontSize = 18.sp,
-        )
-        result?.let { Text(it, fontWeight = FontWeight.SemiBold) }
-        if (!active) {
-            if (s is CallUiState.Ended) Text("Dernier appel : ${outcomeLabel(s.outcome)}")
-            Text("Choisissez le contact à vérifier :", style = MaterialTheme.typography.titleMedium)
-            if (contacts.isEmpty()) Text("Aucun contact.")
-            contacts.sortedBy { it.position }.forEach { c ->
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("${c.label} · ${c.displayName}", style = MaterialTheme.typography.titleMedium)
-                        Text(c.sipAddress, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(if (c.zrtpVerifiedOnce) "Déjà vérifié une fois" else "Jamais vérifié")
-                    }
-                    Button(onClick = {
-                        requireApproval("vérification de l'appareil de ${c.displayName}") {
-                            target = c
-                            result = null
-                            adminLog(actor, "verification_call", contactDetails(c))
-                            runCatching { AppGraph.callEngine.placeVerificationCall(c) }
-                                .onFailure { Log.e(TAG, "placeVerificationCall failed", it) }
-                        }
-                    }) { Text("Appeler pour vérifier") }
-                }
-            }
-            HorizontalDivider()
-            NoteCard(
-                "Téléphone d'un contact perdu, volé ou remplacé ? Un ancien téléphone reste reconnu tant " +
-                    "que les appareils vérifiés ne sont pas oubliés.",
-                warning = true,
-            )
-            OutlinedButton(onClick = { askForgetAll = true }) { Text("Oublier tous les appareils vérifiés") }
-        } else {
-            Text(
-                "Appel de vérification avec ${callContact?.displayName ?: "?"} : ${callStateLabel(s)}",
-                style = MaterialTheme.typography.titleMedium,
-            )
-            val sp = split.takeUnless { forceFullCode }
-            val t = token
-            if (sp != null) {
-                // Applis Linphone actuelles : chacun dit sa moitie et choisit celle de l'autre.
-                Text("1. Dites ce code au contact :", fontSize = 20.sp)
-                Text(
-                    sp.local.uppercase(Locale.ROOT).toList().joinToString(" "),
-                    fontSize = 110.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                )
-                Text("2. Touchez le code que le contact vous lit sur son téléphone :", fontSize = 20.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    sp.remoteChoices.forEach { choice ->
-                        OutlinedButton(onClick = { pick(choice) }) {
-                            Text(
-                                choice.uppercase(Locale.ROOT),
-                                fontSize = 44.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                        }
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Button(
-                        onClick = { pick(null) },
-                        colors = ButtonDefaults.buttonColors(containerColor = KidColors.Red),
-                    ) { Text("Aucun de ces codes", fontSize = 20.sp) }
-                    OutlinedButton(onClick = { runCatching { AppGraph.callEngine.hangUp() } }) {
-                        Text("Raccrocher", fontSize = 20.sp)
-                    }
-                }
-                TextButton(onClick = { forceFullCode = true }) {
-                    Text("Le téléphone du contact affiche un code de 4 caractères")
-                }
-            } else {
-                // Repli : code complet, a comparer avec celui affiche sur le telephone du contact.
-                Text("Lisez chacun à voix haute le code affiché sur votre écran :", fontSize = 18.sp)
-                Text(
-                    text = t?.uppercase(Locale.ROOT)?.toList()?.joinToString(" ") ?: "Code en attente…",
-                    fontSize = if (t != null) 120.sp else 28.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                    modifier = Modifier.padding(vertical = 16.dp),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                    Button(
-                        onClick = { mark(true) },
-                        enabled = t != null,
-                        colors = ButtonDefaults.buttonColors(containerColor = KidColors.Green),
-                    ) { Text("Codes identiques", fontSize = 20.sp) }
-                    Button(
-                        onClick = { mark(false) },
-                        enabled = t != null,
-                        colors = ButtonDefaults.buttonColors(containerColor = KidColors.Red),
-                    ) { Text("Codes différents", fontSize = 20.sp) }
-                    OutlinedButton(onClick = { runCatching { AppGraph.callEngine.hangUp() } }) {
-                        Text("Raccrocher", fontSize = 20.sp)
-                    }
-                }
-            }
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Horaires et limites
@@ -1040,18 +978,17 @@ private fun PinsSection(slot: AdminSlot, onDone: () -> Unit) {
 
 @Composable
 private fun StatusSection(activity: Activity, actor: String) {
-    val registration by AppGraph.callEngine.registration.collectAsStateWithLifecycle()
+    val signal by AppGraph.callEngine.signal.collectAsStateWithLifecycle()
     var report by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     var deviceOwner by remember { mutableStateOf(false) }
     var batteryExempt by remember { mutableStateOf(false) }
-    var hardening by remember { mutableStateOf<List<String>>(emptyList()) }
     var policyErrors by remember { mutableStateOf<List<String>>(emptyList()) }
     val refresh = {
         report = runCatching { AppGraph.kiosk.integrityReport() }.getOrDefault(emptyMap())
         deviceOwner = runCatching { AppGraph.kiosk.isDeviceOwner() }.getOrDefault(false)
         batteryExempt = runCatching { BatteryOptimization.isIgnoring(activity) }.getOrDefault(false)
-        hardening = (AppGraph.callEngine as? LinphoneEngine)?.hardeningViolations.orEmpty()
         policyErrors = (AppGraph.kiosk as? DevicePolicyKiosk)?.lastErrors.orEmpty()
+        refreshSignalStatus()
     }
     // Actualise aussi au retour des Reglages (exemption de batterie).
     LifecycleResumeEffect(Unit) {
@@ -1066,13 +1003,16 @@ private fun StatusSection(activity: Activity, actor: String) {
             if (deviceOwner) "oui" else "non (développement : verrous non appliqués)",
             deviceOwner,
         )
-        StatusLine("Connexion SIP", registrationLabel(registration), registration == RegistrationState.OK)
         StatusLine(
-            "Réglages Linphone imposés",
-            if (hardening.isEmpty()) "OK" else "NON : connexion refusée",
-            hardening.isEmpty(),
+            "Signal prêt pour les appels",
+            if (signal.ready) "oui" else "non : voir la section Signal",
+            signal.ready,
         )
-        hardening.forEach { Text("• $it", color = MaterialTheme.colorScheme.error) }
+        val age = signal.buildAgeDays
+        if (signal.installed && (age == null || age > SIGNAL_BUILD_WARN_DAYS)) {
+            StatusLine("Âge de la version de Signal", buildAgeLabel(age), false)
+        }
+        signal.lastError?.let { Text("Signal : $it", color = MaterialTheme.colorScheme.error) }
         StatusLine("Exemption d'optimisation de batterie", if (batteryExempt) "oui" else "non", batteryExempt)
         if (!batteryExempt) {
             OutlinedButton(onClick = {
@@ -1112,7 +1052,8 @@ private fun StatusSection(activity: Activity, actor: String) {
 private fun openSettingsScreen(activity: Activity, intent: Intent) {
     val kiosk = AppGraph.kiosk
     if (kiosk is DevicePolicyKiosk) {
-        kiosk.enterMaintenance(activity, intent)
+        runCatching { kiosk.enterMaintenance(activity, intent) }
+            .onFailure { Log.e(TAG, "enterMaintenance(intent) failed", it) }
     } else {
         try {
             activity.startActivity(intent)
@@ -1160,7 +1101,7 @@ internal fun formatMinuteOfDay(minute: Int): String =
 
 private fun callLogLine(e: CallLogEntry): String {
     val who = e.contactId?.let { id -> runCatching { AppGraph.contacts.findById(id) }.getOrNull()?.displayName }
-        ?: e.sipAddress
+        ?: if (e.contactId != null) "contact retiré" else "inconnu"
     val direction = when (e.direction) {
         CallDirection.CHILD_TO_CONTACT -> "sortant"
         CallDirection.CONTACT_TO_CHILD -> "entrant"
@@ -1262,8 +1203,6 @@ private fun AdminTextField(
     label: String,
     value: String,
     onValueChange: (String) -> Unit,
-    password: Boolean = false,
-    placeholder: String? = null,
     keyboardType: KeyboardType = KeyboardType.Text,
 ) {
     OutlinedTextField(
@@ -1273,10 +1212,8 @@ private fun AdminTextField(
             onValueChange(it)
         },
         label = { Text(label) },
-        placeholder = if (placeholder != null) ({ Text(placeholder) }) else null,
         singleLine = true,
-        visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
-        keyboardOptions = KeyboardOptions(keyboardType = if (password) KeyboardType.Password else keyboardType),
+        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
         modifier = Modifier.fillMaxWidth().widthIn(max = 720.dp),
     )
 }
@@ -1341,42 +1278,13 @@ private fun NoteCard(text: String, warning: Boolean = false) {
 // Labels
 // ---------------------------------------------------------------------------
 
-private fun CallUiState.isActiveCall(): Boolean =
-    this is CallUiState.Outgoing || this is CallUiState.Incoming ||
-        this is CallUiState.Verifying || this is CallUiState.InCall
-
-private fun CallUiState.contactOrNull(): Contact? = when (this) {
-    is CallUiState.Outgoing -> contact
-    is CallUiState.Incoming -> contact
-    is CallUiState.Verifying -> contact
-    is CallUiState.InCall -> contact
-    is CallUiState.Ended -> contact
-    CallUiState.Idle -> null
-}
-
-private fun callStateLabel(s: CallUiState): String = when (s) {
-    is CallUiState.Outgoing -> "ça sonne chez le contact…"
-    is CallUiState.Incoming -> "appel entrant"
-    is CallUiState.Verifying -> "établissement du chiffrement…"
-    is CallUiState.InCall -> "en communication"
-    is CallUiState.Ended -> "terminé"
-    CallUiState.Idle -> "aucun appel"
-}
-
-private fun registrationLabel(state: RegistrationState): String = when (state) {
-    RegistrationState.NONE -> "non connectée"
-    RegistrationState.IN_PROGRESS -> "connexion en cours…"
-    RegistrationState.OK -> "connectée"
-    RegistrationState.FAILED -> "échec de connexion"
-}
-
-private fun outcomeLabel(outcome: CallOutcome): String = when (outcome) {
+internal fun outcomeLabel(outcome: CallOutcome): String = when (outcome) {
     CallOutcome.COMPLETED -> "terminé"
     CallOutcome.NO_ANSWER -> "sans réponse"
     CallOutcome.DECLINED -> "refusé"
     CallOutcome.BUSY -> "occupé"
-    CallOutcome.NOT_VERIFIED -> "appareil non vérifié"
-    CallOutcome.NETWORK_ERROR -> "erreur réseau"
     CallOutcome.DENIED_BY_RULES -> "bloqué par les règles"
     CallOutcome.CANCELLED -> "annulé"
+    CallOutcome.SIGNAL_UNAVAILABLE -> "Signal indisponible"
+    CallOutcome.TIME_LIMIT -> "durée maximale atteinte"
 }

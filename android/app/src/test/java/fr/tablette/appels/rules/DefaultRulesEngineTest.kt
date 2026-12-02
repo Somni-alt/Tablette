@@ -4,10 +4,10 @@ import fr.tablette.appels.core.Contact
 import fr.tablette.appels.core.ContactRepository
 import fr.tablette.appels.core.DailyWindow
 import fr.tablette.appels.core.DenyReason
+import fr.tablette.appels.core.PhoneNumbers
 import fr.tablette.appels.core.RuleDecision
 import fr.tablette.appels.core.Settings
 import fr.tablette.appels.core.SettingsRepository
-import fr.tablette.appels.core.SipAddresses
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalTime
@@ -17,7 +17,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -28,10 +27,12 @@ class DefaultRulesEngineTest {
     private class FakeContacts(initial: List<Contact>) : ContactRepository {
         private val flow = MutableStateFlow(initial)
         override val contacts: StateFlow<List<Contact>> = flow
-        override fun findBySip(sipAddress: String): Contact? {
-            val n = SipAddresses.normalize(sipAddress) ?: return null
-            return flow.value.firstOrNull { it.sipAddress == n }
+        override fun findByPhone(phoneNumber: String): Contact? {
+            val n = PhoneNumbers.normalize(phoneNumber) ?: return null
+            return flow.value.firstOrNull { it.phoneNumber == n }
         }
+        override fun findByDisplayName(name: String): Contact? =
+            flow.value.firstOrNull { it.displayName.trim().equals(name.trim(), ignoreCase = true) }
         override fun findById(id: String): Contact? = flow.value.firstOrNull { it.id == id }
         override fun upsert(contact: Contact) {
             flow.value = flow.value.filterNot { it.id == contact.id } + contact
@@ -53,14 +54,14 @@ class DefaultRulesEngineTest {
 
     private val zone = ZoneId.of("Europe/Paris")
 
-    private val papa = Contact(id = "papa", displayName = "Papa", label = "PAPA", sipAddress = "sip:papa@sip.linphone.org")
-    private val mamie = Contact(id = "mamie", displayName = "Mamie", label = "MAMIE", sipAddress = "sip:mamie@sip.linphone.org")
+    private val papa = Contact(id = "papa", displayName = "Papa", label = "PAPA", phoneNumber = "+33612345678")
+    private val maman = Contact(id = "maman", displayName = "Maman", label = "MAMAN", phoneNumber = "+33698765432")
     private val tonton = Contact(
-        id = "tonton", displayName = "Tonton", label = "TONTON", sipAddress = "sip:tonton@sip.linphone.org",
+        id = "tonton", displayName = "Tonton", label = "TONTON", phoneNumber = "+33711223344",
         canCallChild = false, childCanCall = false,
     )
 
-    private val contacts = FakeContacts(listOf(papa, mamie, tonton))
+    private val contacts = FakeContacts(listOf(papa, maman, tonton))
     private val settings = FakeSettings(Settings()) // tous les jours 8:00-19:30, 3 tentatives
     private val engine = DefaultRulesEngine(contacts, settings, zone)
 
@@ -222,7 +223,7 @@ class DefaultRulesEngineTest {
     fun childCall_attemptsAreCountedPerContact() {
         repeat(3) { engine.recordAttempt(papa.id, monday10h) }
         assertEquals(denied(DenyReason.TOO_MANY_ATTEMPTS), engine.canChildCall(papa, monday10h))
-        assertEquals(RuleDecision.Allow, engine.canChildCall(mamie, monday10h))
+        assertEquals(RuleDecision.Allow, engine.canChildCall(maman, monday10h))
     }
 
     @Test
@@ -235,17 +236,32 @@ class DefaultRulesEngineTest {
 
     @Test
     fun childCall_unknownContactIsRefused() {
-        val stranger = Contact(id = "x", displayName = "X", label = "X", sipAddress = "sip:x@sip.linphone.org")
+        val stranger = Contact(id = "x", displayName = "X", label = "X", phoneNumber = "+33600000000")
         assertEquals(denied(DenyReason.NOT_WHITELISTED), engine.canChildCall(stranger, monday10h))
+        // Numero connu mais identifiant inconnu : refuse aussi.
+        assertEquals(denied(DenyReason.NOT_WHITELISTED), engine.canChildCall(papa.copy(id = "x"), monday10h))
     }
 
     @Test
-    fun childCall_forgedAddressIsRefused() {
-        // Meme identifiant qu'un contact connu, mais une autre adresse.
-        val forged = papa.copy(sipAddress = "sip:evil@evil.com")
+    fun childCall_forgedNumberIsRefused() {
+        // Meme identifiant qu'un contact connu, mais un autre numero.
+        val forged = papa.copy(phoneNumber = "+33600000000")
         assertEquals(denied(DenyReason.NOT_WHITELISTED), engine.canChildCall(forged, monday10h))
-        val invalid = papa.copy(sipAddress = "sip:papa@sip.linphone.org@evil.com")
+        val invalid = papa.copy(phoneNumber = "06 12 34 56 7a")
         assertEquals(denied(DenyReason.NOT_WHITELISTED), engine.canChildCall(invalid, monday10h))
+        val blank = papa.copy(phoneNumber = "")
+        assertEquals(denied(DenyReason.NOT_WHITELISTED), engine.canChildCall(blank, monday10h))
+    }
+
+    @Test
+    fun childCall_sameNumberInAnotherFormat_isAllowed() {
+        assertEquals(RuleDecision.Allow, engine.canChildCall(papa.copy(phoneNumber = "06 12 34 56 78"), monday10h))
+    }
+
+    @Test
+    fun childCall_changedStoredNumber_refusesTheOldObject() {
+        contacts.upsert(papa.copy(phoneNumber = "+33600000000"))
+        assertEquals(denied(DenyReason.NOT_WHITELISTED), engine.canChildCall(papa, monday10h))
     }
 
     @Test
@@ -265,95 +281,102 @@ class DefaultRulesEngineTest {
 
     @Test
     fun incoming_knownContactAllowed() {
-        val (decision, contact) = engine.canReceive("sip:mamie@sip.linphone.org", monday10h, busy = false)
-        assertEquals(RuleDecision.Allow, decision)
-        assertEquals(mamie, contact)
+        assertEquals(RuleDecision.Allow, engine.canReceive(maman, monday10h, busy = false))
+        assertEquals(RuleDecision.Allow, engine.canReceive(papa, monday10h, busy = false))
     }
 
     @Test
-    fun incoming_addressIsNormalisedBeforeLookup() {
-        val (decision, contact) = engine.canReceive("\"Mamie\" <SIP:Mamie@sip.linphone.org:5061;transport=tls>", monday10h, false)
-        assertEquals(RuleDecision.Allow, decision)
-        assertEquals(mamie, contact)
+    fun incoming_unknownCallerRefused() {
+        assertEquals(denied(DenyReason.NOT_WHITELISTED), engine.canReceive(null, monday10h, busy = false))
     }
 
     @Test
-    fun incoming_unknownAddressRefused() {
-        val (decision, contact) = engine.canReceive("sip:inconnu@sip.linphone.org", monday10h, false)
-        assertEquals(denied(DenyReason.NOT_WHITELISTED), decision)
-        assertNull(contact)
+    fun incoming_unknownCallerRefusedBeforeEverythingElse() {
+        settings.update { it.copy(pauseUntilEpochMs = Long.MAX_VALUE) }
+        assertEquals(denied(DenyReason.NOT_WHITELISTED), engine.canReceive(null, at(DayOfWeek.MONDAY, 3), busy = true))
     }
 
     @Test
-    fun incoming_invalidAddressRefused() {
-        for (raw in listOf("", "mamie@sip.linphone.org", "sip:ma%6Dmie@sip.linphone.org", "sip:mamie")) {
-            val (decision, contact) = engine.canReceive(raw, monday10h, false)
-            assertEquals(raw, denied(DenyReason.NOT_WHITELISTED), decision)
-            assertNull(raw, contact)
+    fun incoming_contactNotInRepositoryRefused() {
+        val stranger = Contact(id = "x", displayName = "X", label = "X", phoneNumber = "+33600000000")
+        assertEquals(denied(DenyReason.NOT_WHITELISTED), engine.canReceive(stranger, monday10h, false))
+        // Un objet fabrique avec le numero de Maman mais un autre identifiant.
+        assertEquals(denied(DenyReason.NOT_WHITELISTED), engine.canReceive(maman.copy(id = "x"), monday10h, false))
+    }
+
+    @Test
+    fun incoming_forgedNumberRefused() {
+        for (phone in listOf("+33600000000", "", "06 98 76 54 3x", "+330698765432")) {
+            assertEquals(phone, denied(DenyReason.NOT_WHITELISTED), engine.canReceive(maman.copy(phoneNumber = phone), monday10h, false))
         }
     }
 
     @Test
-    fun incoming_spoofingAttemptsRefused() {
-        for (raw in listOf(
-            "sip:mamie@sip.linphone.org@evil.com",
-            "sip:mamie@evil.com;x=@sip.linphone.org",
-            "sip:mamie@sip.linphone.org.evil.com",
-            "<sip:mamie@sip.linphone.org> <sip:evil@evil.com>",
-            "sip:mаmie@sip.linphone.org",
-        )) {
-            val (decision, contact) = engine.canReceive(raw, monday10h, false)
-            assertEquals(raw, denied(DenyReason.NOT_WHITELISTED), decision)
-            assertNull(raw, contact)
-        }
+    fun incoming_sameNumberInAnotherFormat_isAllowed() {
+        assertEquals(RuleDecision.Allow, engine.canReceive(maman.copy(phoneNumber = "06 98 76 54 32"), monday10h, false))
+    }
+
+    @Test
+    fun incoming_removedContactRefused() {
+        contacts.remove(maman.id)
+        assertEquals(denied(DenyReason.NOT_WHITELISTED), engine.canReceive(maman, monday10h, false))
     }
 
     @Test
     fun incoming_contactNotAllowedToCall() {
-        val (decision, contact) = engine.canReceive("sip:tonton@sip.linphone.org", monday10h, false)
-        assertEquals(denied(DenyReason.NOT_PERMITTED), decision)
-        assertEquals(tonton, contact)
+        assertEquals(denied(DenyReason.NOT_PERMITTED), engine.canReceive(tonton, monday10h, false))
+    }
+
+    @Test
+    fun incoming_staleContactUsesStoredPermission() {
+        contacts.upsert(maman.copy(canCallChild = false))
+        // L'objet passe dit encore "oui", le depot dit "non" : refuse.
+        assertEquals(denied(DenyReason.NOT_PERMITTED), engine.canReceive(maman, monday10h, false))
     }
 
     @Test
     fun incoming_permissionCheckedBeforeBusy() {
-        val (decision, _) = engine.canReceive("sip:tonton@sip.linphone.org", monday10h, busy = true)
-        assertEquals(denied(DenyReason.NOT_PERMITTED), decision)
+        assertEquals(denied(DenyReason.NOT_PERMITTED), engine.canReceive(tonton, monday10h, busy = true))
     }
 
     @Test
     fun incoming_busy() {
-        val (decision, contact) = engine.canReceive("sip:mamie@sip.linphone.org", monday10h, busy = true)
-        assertEquals(denied(DenyReason.BUSY), decision)
-        assertEquals(mamie, contact)
+        assertEquals(denied(DenyReason.BUSY), engine.canReceive(maman, monday10h, busy = true))
     }
 
     @Test
     fun incoming_busyCheckedBeforePauseAndHours() {
         settings.update { it.copy(pauseUntilEpochMs = Long.MAX_VALUE) }
-        val (decision, _) = engine.canReceive("sip:mamie@sip.linphone.org", at(DayOfWeek.MONDAY, 3), busy = true)
-        assertEquals(denied(DenyReason.BUSY), decision)
+        assertEquals(denied(DenyReason.BUSY), engine.canReceive(maman, at(DayOfWeek.MONDAY, 3), busy = true))
     }
 
     @Test
     fun incoming_paused() {
         settings.update { it.copy(pauseUntilEpochMs = monday10h + 1) }
-        val (decision, contact) = engine.canReceive("sip:mamie@sip.linphone.org", monday10h, false)
-        assertEquals(denied(DenyReason.PAUSED), decision)
-        assertEquals(mamie, contact)
+        assertEquals(denied(DenyReason.PAUSED), engine.canReceive(maman, monday10h, false))
+        assertEquals(RuleDecision.Allow, engine.canReceive(maman, monday10h + 1, false))
+    }
+
+    @Test
+    fun incoming_pauseCheckedBeforeHours() {
+        settings.update { it.copy(pauseUntilEpochMs = Long.MAX_VALUE) }
+        assertEquals(denied(DenyReason.PAUSED), engine.canReceive(maman, at(DayOfWeek.SATURDAY, 22), false))
     }
 
     @Test
     fun incoming_outsideHours() {
-        val (decision, contact) = engine.canReceive("sip:mamie@sip.linphone.org", at(DayOfWeek.SATURDAY, 22), false)
-        assertEquals(denied(DenyReason.OUTSIDE_CALL_HOURS), decision)
-        assertEquals(mamie, contact)
+        assertEquals(denied(DenyReason.OUTSIDE_CALL_HOURS), engine.canReceive(maman, at(DayOfWeek.SATURDAY, 22), false))
+    }
+
+    @Test
+    fun incoming_noHoursAtAll_refused() {
+        windows() // reglages illisibles : aucune plage (FileSettingsRepository.CLOSED_SETTINGS)
+        assertEquals(denied(DenyReason.OUTSIDE_CALL_HOURS), engine.canReceive(maman, monday10h, false))
     }
 
     @Test
     fun incoming_attemptsDoNotLimitIncomingCalls() {
-        repeat(5) { engine.recordAttempt(mamie.id, monday10h) }
-        val (decision, _) = engine.canReceive("sip:mamie@sip.linphone.org", monday10h, false)
-        assertEquals(RuleDecision.Allow, decision)
+        repeat(5) { engine.recordAttempt(maman.id, monday10h) }
+        assertEquals(RuleDecision.Allow, engine.canReceive(maman, monday10h, false))
     }
 }

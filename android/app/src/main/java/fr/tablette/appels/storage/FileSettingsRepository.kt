@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * Settings (call hours, pause, limits), stored in "settings.json".
  * Missing file (first run): default hours. Unreadable file: NO call hours at all (fail closed)
  * until a parent saves the hours again in admin mode.
+ * Keys written by older versions (for example the Linphone-era "zrtpGateTimeoutSeconds") are ignored.
  */
 class FileSettingsRepository(dir: File) : SettingsRepository {
 
@@ -53,7 +54,6 @@ class FileSettingsRepository(dir: File) : SettingsRepository {
         require(s.maxCallMinutes >= 1) { "maxCallMinutes must be >= 1" }
         require(s.maxAttemptsPer10Min >= 1) { "maxAttemptsPer10Min must be >= 1" }
         require(s.ringTimeoutSeconds >= 1) { "ringTimeoutSeconds must be >= 1" }
-        require(s.zrtpGateTimeoutSeconds >= 1) { "zrtpGateTimeoutSeconds must be >= 1" }
     }
 
     companion object {

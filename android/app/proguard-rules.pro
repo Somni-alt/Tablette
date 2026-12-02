@@ -1,3 +1,2 @@
-# linphone-sdk utilise JNI et la reflexion : ne rien retirer.
--keep class org.linphone.** { *; }
--dontwarn org.linphone.**
+# Pas de regle particuliere : les composants declares dans le manifeste sont gardes par AGP et
+# kotlinx-serialization fournit ses propres regles.

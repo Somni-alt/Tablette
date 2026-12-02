@@ -3,6 +3,5 @@
     <string name="app_name">Tablette</string>
     <string name="admin_receiver_label">Gestion de la tablette</string>
     <string name="admin_receiver_description">Verrouille la tablette sur l application d appels.</string>
-    <string name="call_channel_name">Appels</string>
     <string name="service_channel_name">Connexion</string>
 </resources>

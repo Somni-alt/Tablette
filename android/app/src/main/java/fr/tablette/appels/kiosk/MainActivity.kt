@@ -32,7 +32,11 @@ import kotlinx.coroutines.withContext
  *
  * - Applies the device policies and starts CallService (never from BOOT_COMPLETED).
  * - Immersive mode, Back does nothing, screen kept on only while a call is in progress.
- * - Brought to front by the Ringer's full-screen intent: the UI simply shows the engine state.
+ * - Signal's call screen covers it during a call; the call module brings it back to the front
+ *   when the call ends, and for an incoming call (our own incoming screen). The UI simply shows
+ *   the engine state.
+ * - Every resume re-enters lock task (this also ends the maintenance and Signal setup modes) and
+ *   refreshes the Signal status (a parent may have changed a setting).
  * - Without Device Owner (emulator), the policies are skipped by the kiosk module: no crash.
  */
 class MainActivity : ComponentActivity() {
@@ -44,7 +48,7 @@ class MainActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = Unit
         })
-        // Pas de capture d'ecran de l'appel (securite 3.13). Laisse en debug pour les captures de dev.
+        // Pas de capture d'ecran de nos ecrans (securite 3.13). Laisse en debug pour les captures de dev.
         if (!BuildConfig.DEBUG) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         hideSystemBars()
@@ -56,7 +60,7 @@ class MainActivity : ComponentActivity() {
         }
 
         applyPoliciesInBackground()
-        startCallService()
+        startCallEngine()
         keepScreenOnDuringCalls()
 
         setContent {
@@ -69,8 +73,12 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         hideSystemBars()
-        // onResume suit toujours onCreate : c'est ici qu'on (re)verrouille, y compris au retour de maintenance.
-        if (AppGraph.isInitialized) safely("enterLockTask") { AppGraph.kiosk.enterLockTask(this) }
+        if (!AppGraph.isInitialized) return
+        // onResume suit toujours onCreate : c'est ici qu'on (re)verrouille, y compris au retour de
+        // maintenance ou du mode inscription Signal.
+        safely("enterLockTask") { AppGraph.kiosk.enterLockTask(this) }
+        // Un parent a pu changer une autorisation (notifications, superposition) dans les Reglages.
+        safely("refreshStatus") { AppGraph.callEngine.refreshStatus() }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -80,7 +88,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        // Notification plein ecran du Ringer : rien a faire, l'ecran suit deja l'etat du moteur.
+        // Ramenee au premier plan par le module d'appel : rien a faire, l'ecran suit l'etat du moteur.
         setIntent(intent)
     }
 
@@ -110,33 +118,40 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startCallService() {
+    /**
+     * Starts the foreground CallService (keeps the process alive for the Signal watch), and starts
+     * the engine directly as well: start() is idempotent, and incoming calls must work even if the
+     * service could not start.
+     */
+    private fun startCallEngine() {
         try {
             startForegroundService(Intent(this, CallService::class.java))
         } catch (e: Exception) {
             Log.e(TAG, "Cannot start CallService", e)
         }
+        safely("callEngine.start") { AppGraph.callEngine.start() }
     }
 
     /**
-     * FLAG_KEEP_SCREEN_ON only during Outgoing / Incoming / Verifying / InCall.
-     * Volume keys drive the call stream once the call is picked up (Linphone plays call audio as
-     * voice communication; without androidx.media the SDK does not switch the audio mode itself).
+     * FLAG_KEEP_SCREEN_ON only during Outgoing / Incoming / InCall.
+     * If our InCall screen is visible (Signal's call screen normally covers it), the volume keys
+     * drive the call stream.
      */
     private fun keepScreenOnDuringCalls() {
         lifecycleScope.launch {
             AppGraph.callEngine.state.collect { state ->
                 val inCall = state is CallUiState.Outgoing || state is CallUiState.Incoming ||
-                    state is CallUiState.Verifying || state is CallUiState.InCall
+                    state is CallUiState.InCall
                 if (inCall) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 } else {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
-                val pickedUp = state is CallUiState.Outgoing || state is CallUiState.Verifying ||
-                    state is CallUiState.InCall
-                volumeControlStream =
-                    if (pickedUp) AudioManager.STREAM_VOICE_CALL else AudioManager.USE_DEFAULT_STREAM_TYPE
+                volumeControlStream = if (state is CallUiState.InCall) {
+                    AudioManager.STREAM_VOICE_CALL
+                } else {
+                    AudioManager.USE_DEFAULT_STREAM_TYPE
+                }
             }
         }
     }

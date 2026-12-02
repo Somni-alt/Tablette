@@ -4,6 +4,7 @@ import fr.tablette.appels.core.AdminSlot
 import fr.tablette.appels.core.Contact
 import fr.tablette.appels.core.DailyWindow
 import fr.tablette.appels.core.Settings
+import fr.tablette.appels.core.TextMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -16,7 +17,7 @@ class GovernanceTest {
         id = "p",
         displayName = "Papa",
         label = "PAPA",
-        sipAddress = "sip:papa@sip.linphone.org",
+        phoneNumber = "+33612345678",
         canCallChild = false,
         childCanCall = false,
     )
@@ -39,9 +40,11 @@ class GovernanceTest {
     }
 
     @Test
-    fun contact_newAddressOrRightOn_isWidening() {
+    fun contact_newNumberNameOrRightOn_isWidening() {
         assertTrue(Governance.isWideningContactChange(null, papa))
-        assertTrue(Governance.isWideningContactChange(papa, papa.copy(sipAddress = "sip:autre@sip.linphone.org")))
+        assertTrue(Governance.isWideningContactChange(papa, papa.copy(phoneNumber = "+33698765432")))
+        // Le nom sert a reconnaitre l'appelant quand Signal ne donne pas le numero.
+        assertTrue(Governance.isWideningContactChange(papa, papa.copy(displayName = "Papou")))
         assertTrue(Governance.isWideningContactChange(papa, papa.copy(canCallChild = true)))
         assertTrue(Governance.isWideningContactChange(papa, papa.copy(childCanCall = true)))
     }
@@ -51,7 +54,9 @@ class GovernanceTest {
         val full = papa.copy(canCallChild = true, childCanCall = true)
         assertFalse(Governance.isWideningContactChange(full, full.copy(canCallChild = false)))
         assertFalse(Governance.isWideningContactChange(full, full.copy(childCanCall = false)))
-        assertFalse(Governance.isWideningContactChange(full, full.copy(displayName = "Papou", label = "PAPOU", position = 3)))
+        assertFalse(Governance.isWideningContactChange(full, full.copy(label = "PAPOU", position = 3)))
+        // Meme nom a la casse et aux espaces pres (meme regle que findByDisplayName).
+        assertFalse(Governance.isWideningContactChange(full, full.copy(displayName = "  papa ")))
         assertFalse(Governance.isWideningContactChange(full, full))
     }
 
@@ -92,8 +97,14 @@ class GovernanceTest {
         val base = Settings()
         assertTrue(Governance.isWideningSettingsChange(base, base.copy(maxCallMinutes = base.maxCallMinutes + 5)))
         assertTrue(Governance.isWideningSettingsChange(base, base.copy(maxAttemptsPer10Min = base.maxAttemptsPer10Min + 1)))
-        assertTrue(Governance.isWideningSettingsChange(base, base.copy(zrtpGateTimeoutSeconds = 30)))
         assertFalse(Governance.isWideningSettingsChange(base, base.copy(maxCallMinutes = 5, maxAttemptsPer10Min = 1)))
+    }
+
+    @Test
+    fun ringDurationAndTextMode_areNotWidening() {
+        val base = Settings()
+        assertFalse(Governance.isWideningSettingsChange(base, base.copy(ringTimeoutSeconds = 90)))
+        assertFalse(Governance.isWideningSettingsChange(base, base.copy(textMode = TextMode.NONE)))
     }
 
     @Test

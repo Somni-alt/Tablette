@@ -8,17 +8,22 @@ import android.os.PowerManager
 import android.provider.Settings
 
 /**
- * Exemption de l'optimisation de batterie, pour garder la connexion SIP en veille
- * (docs/architecture.md 4.3). Sert a la liste de controle du mode administrateur.
+ * Exemption de l'optimisation de batterie : notre appli (surveillance des notifications de Signal,
+ * mises a jour) et Signal lui-meme (reception des appels en veille). Sert a la liste de controle
+ * du mode administrateur.
  *
  * Le dialogue est fourni par les Reglages d'Android, masques et bloques par le mode verrouille :
  * l'ouvrir avec DevicePolicyKiosk.enterMaintenance(activity, BatteryOptimization.requestIntent(activity)).
+ * Pour Signal, c'est Signal qui le demande pendant son inscription, ou Reglages > Applications >
+ * Signal > Batterie > Non restreinte en mode maintenance.
  */
 object BatteryOptimization {
 
-    fun isIgnoring(context: Context): Boolean =
+    fun isIgnoring(context: Context): Boolean = isIgnoring(context, context.packageName)
+
+    fun isIgnoring(context: Context, packageName: String): Boolean =
         context.getSystemService(PowerManager::class.java)
-            ?.isIgnoringBatteryOptimizations(context.packageName) == true
+            ?.isIgnoringBatteryOptimizations(packageName) == true
 
     /** Tablette familiale dediee : l'exemption est justifiee (appels entrants en veille). */
     @SuppressLint("BatteryLife")

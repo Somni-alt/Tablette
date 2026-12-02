@@ -30,6 +30,9 @@ object KidColors {
     val PlugAccent = Color(0xFFF2A33A)
     val Camera = Color(0xFF263238)
     val RecDot = Color(0xFFE53935)
+    val Tablet = Color(0xFF37474F)
+    val TabletScreen = Color(0xFFCFD8DC)
+    val Wrench = Color(0xFFF2A33A)
 
     /** Background colours for a contact without photo (picked from the contact id). */
     val LetterPalette = listOf(

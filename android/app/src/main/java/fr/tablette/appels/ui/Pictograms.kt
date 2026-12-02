@@ -114,6 +114,25 @@ fun CameraOnPictogram(modifier: Modifier = Modifier) {
     }
 }
 
+/** Tablet with an orange wrench across its screen: "the tablet is not ready, ask a parent". */
+@Composable
+fun NotReadyPictogram(modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val q = square()
+        drawRoundRect(KidColors.Tablet, q.p(0.06f, 0.18f), q.sz(0.88f, 0.64f), CornerRadius(q.s * 0.08f))
+        drawRoundRect(KidColors.TabletScreen, q.p(0.12f, 0.24f), q.sz(0.76f, 0.52f), CornerRadius(q.s * 0.03f))
+        rotate(-40f) {
+            val wrench = KidColors.Wrench
+            // Manche, anneau au bout, tete ouverte a droite.
+            drawRoundRect(wrench, q.p(0.20f, 0.455f), q.sz(0.48f, 0.09f), CornerRadius(q.s * 0.045f))
+            drawCircle(wrench, radius = q.s * 0.07f, center = q.p(0.22f, 0.5f))
+            val head = Path().apply { addOval(Rect(q.p(0.71f, 0.5f), q.s * 0.14f)) }
+            val jaw = Path().apply { addRect(Rect(q.p(0.75f, 0.455f), q.sz(0.22f, 0.09f))) }
+            drawPath(Path().apply { op(head, jaw, PathOperation.Difference) }, wrench)
+        }
+    }
+}
+
 /** Telephone handset. [hangUp] = horizontal handset (red button), otherwise tilted (green button). */
 @Composable
 fun HandsetPictogram(modifier: Modifier = Modifier, color: Color = KidColors.White, hangUp: Boolean = false) {

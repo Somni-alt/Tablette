@@ -46,14 +46,18 @@ object Voice {
     fun cannotCallNow(name: String) = "On ne peut pas appeler $name maintenant, on réessaiera plus tard"
 
     const val NO_NETWORK = "La tablette n'a pas de réseau"
+    const val NOT_READY = "La tablette n'est pas prête, demande à papa ou maman"
     const val LOW_BATTERY = "Branche-moi"
-    const val CALL_ENDING_SOON = "Bientôt, il faudra dire au revoir"
+    const val SOMETHING_WENT_WRONG = "Ça n'a pas marché. Demande à papa ou maman de t'aider."
 
     /** Sentence for the end-of-call screen, or null for silence. */
     fun ended(name: String?, outcome: CallOutcome, direction: CallDirection): String? {
         val outgoing = direction == CallDirection.CHILD_TO_CONTACT
         return when (outcome) {
             CallOutcome.COMPLETED -> if (name != null) "Au revoir $name !" else "Au revoir !"
+            CallOutcome.TIME_LIMIT ->
+                if (name != null) "C'est l'heure de dire au revoir. Au revoir $name !"
+                else "C'est l'heure de dire au revoir. Au revoir !"
             CallOutcome.NO_ANSWER -> when {
                 !outgoing -> if (name != null) "On rappellera $name plus tard" else null
                 name != null -> "$name n'a pas répondu, on réessaiera plus tard"
@@ -67,12 +71,10 @@ object Voice {
             CallOutcome.BUSY ->
                 if (name != null) "$name est déjà au téléphone, on réessaiera plus tard"
                 else "On ne peut pas appeler maintenant, on réessaiera plus tard"
-            CallOutcome.NOT_VERIFIED -> "Ça n'a pas marché. Demande à un grand de t'aider."
-            CallOutcome.NETWORK_ERROR -> "La tablette n'a pas de réseau, on réessaiera plus tard"
-            CallOutcome.DENIED_BY_RULES ->
-                if (!outgoing) null
-                else if (name != null) cannotCallNow(name)
-                else "On ne peut pas appeler maintenant, on réessaiera plus tard"
+            CallOutcome.SIGNAL_UNAVAILABLE -> SOMETHING_WENT_WRONG
+            // Appel de l'enfant refuse par les regles : le moteur dit deja la raison precise
+            // ("Papa dort, on l'appellera demain"), il ne faut pas la couper.
+            CallOutcome.DENIED_BY_RULES -> null
             CallOutcome.CANCELLED ->
                 if (!outgoing && name != null) "$name a raccroché, on rappellera plus tard" else null
         }

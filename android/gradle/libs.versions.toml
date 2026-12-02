@@ -7,7 +7,6 @@ lifecycle = "2.9.4"
 composeBom = "2025.10.01"
 serialization = "1.9.0"
 coroutines = "1.10.2"
-linphone = "5.5.45"
 junit = "4.13.2"
 
 [libraries]
@@ -23,7 +22,6 @@ androidx-compose-ui-tooling-preview = { group = "androidx.compose.ui", name = "u
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "serialization" }
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "coroutines" }
-linphone-sdk = { group = "org.linphone", name = "linphone-sdk-android", version.ref = "linphone" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 
 [plugins]
