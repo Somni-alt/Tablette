@@ -1,30 +1,36 @@
 package fr.tablette.appels.core
 
 import android.app.Activity
-import android.view.TextureView
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.Serializable
 
 /*
- * Contrats partages entre les modules. Chaque module implemente ses interfaces
+ * Contrats partages entre les modules (version Signal). Chaque module implemente ses interfaces
  * dans son propre paquet ; AppGraph (core/AppGraph.kt) les assemble au demarrage.
  * Ne pas modifier ces signatures sans mettre a jour tous les modules.
+ *
+ * Principe : l'application officielle Signal (org.thoughtcrime.securesms) transporte les appels,
+ * cachee derriere nos ecrans. Notre application decide qui peut appeler, quand, et n'ouvre la
+ * camera et le micro (verrous systeme du gestionnaire d'appareil) qu'apres l'appui de l'enfant.
  */
+
+/** Paquet de l'application Signal officielle. */
+const val SIGNAL_PACKAGE = "org.thoughtcrime.securesms"
 
 // ---------------------------------------------------------------------------
 // Donnees
 // ---------------------------------------------------------------------------
 
-/** Un contact approuve. L'adresse SIP complete est la seule cle de la liste blanche. */
+/** Un contact approuve. Son numero de telephone (format E.164) est la cle de la liste blanche. */
 @Serializable
 data class Contact(
     val id: String,
-    /** Nom utilise par la voix de secours, par exemple "Papa". */
+    /** Nom ecrit dans le carnet d'adresses de la tablette (donc affiche par Signal), par exemple "Papa". */
     val displayName: String,
     /** Mot affiche en gros sous la photo, par exemple "PAPA". */
     val label: String,
-    /** Adresse SIP complete et normalisee, par exemple "sip:abc123@sip.linphone.org". */
-    val sipAddress: String,
+    /** Numero normalise E.164, par exemple "+33612345678" (voir PhoneNumbers.normalize). */
+    val phoneNumber: String,
     val photoPath: String? = null,
     /** Annonce enregistree : "Tu veux appeler Papa ?" */
     val promptConfirmPath: String? = null,
@@ -34,11 +40,6 @@ data class Contact(
     val canCallChild: Boolean = true,
     /** L'enfant a le droit d'appeler ce contact. */
     val childCanCall: Boolean = true,
-    /**
-     * Verifie en personne (ecrit seulement par le moteur d'appel). Requis par la porte ZRTP EN PLUS
-     * du cache ZRTP de Linphone : le remettre a false retire la confiance tout de suite.
-     */
-    val zrtpVerifiedOnce: Boolean = false,
     val position: Int = 0,
 )
 
@@ -59,30 +60,31 @@ data class Settings(
     val maxCallMinutes: Int = 20,
     /** Nombre maximal de tentatives vers un meme contact sur 10 minutes. */
     val maxAttemptsPer10Min: Int = 3,
+    /** Duree maximale de notre ecran d'appel entrant avant refus automatique. */
     val ringTimeoutSeconds: Int = 45,
-    /** Delai maximal pour que ZRTP confirme un appareil verifie, sinon raccrochage. */
-    val zrtpGateTimeoutSeconds: Int = 10,
     val textMode: TextMode = TextMode.UPPERCASE,
-)
-
-@Serializable
-data class SipAccountConfig(
-    val username: String,
-    val password: String,
-    val domain: String = "sip.linphone.org",
 )
 
 enum class CallDirection { CHILD_TO_CONTACT, CONTACT_TO_CHILD }
 
 enum class CallOutcome {
-    COMPLETED, NO_ANSWER, DECLINED, BUSY, NOT_VERIFIED, NETWORK_ERROR, DENIED_BY_RULES, CANCELLED,
+    /** Appel termine normalement (Signal ne dit pas toujours s'il y a eu reponse). */
+    COMPLETED,
+    NO_ANSWER,
+    DECLINED,
+    BUSY,
+    DENIED_BY_RULES,
+    CANCELLED,
+    /** Signal absent, non inscrit, ou ligne de contact Signal introuvable. */
+    SIGNAL_UNAVAILABLE,
+    /** Duree maximale atteinte : raccrochage force. */
+    TIME_LIMIT,
 }
 
 @Serializable
 data class CallLogEntry(
     val atEpochMs: Long,
     val contactId: String?,
-    val sipAddress: String,
     val direction: CallDirection,
     val outcome: CallOutcome,
     val durationSeconds: Long = 0,
@@ -104,8 +106,10 @@ enum class AdminSlot { PARENT_A, PARENT_B }
 
 interface ContactRepository {
     val contacts: StateFlow<List<Contact>>
-    /** Recherche par adresse SIP normalisee (voir SipAddresses.normalize). */
-    fun findBySip(sipAddress: String): Contact?
+    /** Recherche par numero normalise (voir PhoneNumbers.normalize). */
+    fun findByPhone(phoneNumber: String): Contact?
+    /** Recherche exacte par nom (sans tenir compte de la casse ni des espaces en trop). */
+    fun findByDisplayName(name: String): Contact?
     fun findById(id: String): Contact?
     fun upsert(contact: Contact)
     fun remove(id: String)
@@ -114,11 +118,6 @@ interface ContactRepository {
 interface SettingsRepository {
     val settings: StateFlow<Settings>
     fun update(transform: (Settings) -> Settings)
-}
-
-interface SipAccountRepository {
-    fun load(): SipAccountConfig?
-    fun save(config: SipAccountConfig)
 }
 
 interface CallLogRepository {
@@ -155,33 +154,53 @@ sealed interface RuleDecision {
 
 interface RulesEngine {
     fun canChildCall(contact: Contact, nowMs: Long): RuleDecision
-    /** Decision pour un appel entrant. Renvoie aussi le contact reconnu, s'il existe. */
-    fun canReceive(fromSipAddress: String, nowMs: Long, busy: Boolean): Pair<RuleDecision, Contact?>
+    /** Decision pour un appel entrant. Un appelant non reconnu (null) est toujours refuse. */
+    fun canReceive(caller: Contact?, nowMs: Long, busy: Boolean): RuleDecision
     fun recordAttempt(contactId: String, nowMs: Long)
     fun isInCallHours(nowMs: Long): Boolean
     fun isPaused(nowMs: Long): Boolean
 }
 
 // ---------------------------------------------------------------------------
-// Appels (module call/)
+// Appels via Signal (module call/)
 // ---------------------------------------------------------------------------
 
-enum class RegistrationState { NONE, IN_PROGRESS, OK, FAILED }
+/** Etat de Signal sur la tablette, pour l'ecran administrateur et les ecrans de l'enfant. */
+data class SignalStatus(
+    val installed: Boolean = false,
+    val versionName: String? = null,
+    /** Age de la version installee en jours (Signal expire une version apres 90 jours au plus). */
+    val buildAgeDays: Int? = null,
+    /** Notre ecouteur de notifications est autorise (indispensable pour les appels entrants). */
+    val notificationAccess: Boolean = false,
+    /** Notre application peut revenir au premier plan apres un appel (autorisation de superposition). */
+    val canReturnToForeground: Boolean = false,
+    /** Notre application peut lancer un appel Signal (permission CALL_PHONE). */
+    val canPlaceCalls: Boolean = false,
+    /** Pour chaque contact (id), Signal a cree sa ligne "appel video" dans le carnet d'adresses. */
+    val videoCallRowFound: Map<String, Boolean> = emptyMap(),
+    /** Derniere erreur lisible (francais), ou null. */
+    val lastError: String? = null,
+) {
+    /** La tablette peut appeler et etre appelee. */
+    val ready: Boolean get() = installed && notificationAccess && canPlaceCalls
+}
 
 sealed interface CallUiState {
     data object Idle : CallUiState
+    /** L'enfant a confirme : Signal lance l'appel. */
     data class Outgoing(val contact: Contact) : CallUiState
+    /** Un contact appelle : notre ecran sonne, rien n'est decroche. */
     data class Incoming(val contact: Contact) : CallUiState
-    /** Appel decroche, tout est coupe en attendant la verification ZRTP. */
-    data class Verifying(val contact: Contact, val direction: CallDirection) : CallUiState
+    /** Appel en cours dans l'ecran de Signal ; camera et micro ouverts. */
     data class InCall(val contact: Contact, val startedAtEpochMs: Long) : CallUiState
     data class Ended(val contact: Contact?, val outcome: CallOutcome) : CallUiState
 }
 
 interface CallEngine {
     val state: StateFlow<CallUiState>
-    val registration: StateFlow<RegistrationState>
-    /** Demarre linphone-sdk et l'enregistrement. Idempotent. */
+    val signal: StateFlow<SignalStatus>
+    /** Demarre la surveillance (notifications de Signal, etat, mises a jour). Idempotent. */
     fun start()
     fun stop()
     /** Appele uniquement depuis un appui de l'enfant sur le bouton vert. */
@@ -190,26 +209,22 @@ interface CallEngine {
     fun answer()
     fun decline()
     fun hangUp()
-    fun setVideoViews(remote: TextureView?, preview: TextureView?)
-
-    // Ceremonie de verification en face a face (mode administrateur uniquement).
-    /** Code ZRTP (SAS) de l'appel en cours, ou null. */
-    fun currentAuthToken(): String?
-    fun markCurrentCallVerified(verified: Boolean)
-    /** Appel de verification depuis le mode administrateur : ne passe pas par la porte ZRTP. */
-    fun placeVerificationCall(contact: Contact)
+    /** Ecrit les contacts approuves dans le carnet d'adresses local pour que Signal les trouve. */
+    fun syncContacts()
+    /** Recalcule SignalStatus (apres un changement de reglage dans le mode administrateur). */
+    fun refreshStatus()
 }
 
 // ---------------------------------------------------------------------------
 // Gestion de l'appareil (module admin/)
 // ---------------------------------------------------------------------------
 
-/** Verrous systeme de la camera et du micro (gestionnaire d'appareil). */
+/** Verrous systeme de la camera et du micro (gestionnaire d'appareil). Ils valent aussi pour Signal. */
 interface MediaGuard {
     val captureAllowed: StateFlow<Boolean>
     /** setCameraDisabled(true) et DISALLOW_UNMUTE_MICROPHONE. Etat par defaut. */
     fun blockCapture()
-    /** Leve les deux verrous. Appele seulement apres l'appui de l'enfant et la porte ZRTP. */
+    /** Leve les deux verrous. Appele seulement apres l'appui de l'enfant sur le bouton vert. */
     fun allowCapture()
 }
 
@@ -220,6 +235,12 @@ interface KioskController {
     fun enterLockTask(activity: Activity)
     /** Sortie temporaire du kiosque (mode maintenance, code parent obligatoire). */
     fun enterMaintenance(activity: Activity)
+    /**
+     * Mode inscription Signal (code parent obligatoire, limite dans le temps) : sortie du kiosque,
+     * SMS et appels telephoniques entrants temporairement autorises pour recevoir le code de
+     * verification de Signal, puis ouverture de Signal.
+     */
+    fun enterSignalSetup(activity: Activity)
     fun exitMaintenance(activity: Activity)
     /** Rapport lisible de l'etat (pour l'ecran administrateur et les tests). */
     fun integrityReport(): Map<String, Boolean>
